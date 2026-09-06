@@ -277,7 +277,7 @@ EpollInterest Connection::drive_write() {
     if (streaming && stream_ && request_.method() != Method::Head) {
         write_vectors_.clear();
         write_offset_ = 0;
-        write_buffer_.clear();
+        reclaim_response_buffers(write_buffer_, compressed_body_);
         pending_response_.reset();
         notifier_ = reactor_->make_notifier(fd_.get());
         try {
@@ -304,7 +304,7 @@ EpollInterest Connection::drive_write() {
     pending_response_.reset();
     write_vectors_.clear();
     write_offset_ = 0;
-    write_buffer_.clear();
+    reclaim_response_buffers(write_buffer_, compressed_body_);
 
     // Error responses and streams converge here with keep_alive disabled.
     const bool keep_alive =

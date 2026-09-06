@@ -55,6 +55,7 @@ struct TransportResult {
 };
 
 inline constexpr size_t kMaxWriteVectors = 4;
+inline constexpr size_t kTlsWriteChunkBytes = 16'384;
 
 class PlainTransport {
 public:

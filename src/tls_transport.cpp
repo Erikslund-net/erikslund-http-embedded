@@ -1,5 +1,6 @@
 #include "internal/transport.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -205,8 +206,13 @@ void record_write_outcome(StalledWrite& pending, const TransportResult& outcome,
         scratch.clear();
         scratch.reserve(total);
         for (const iovec& vector : vectors) {
+            const size_t bytes = std::min(vector.iov_len, total - scratch.size());
+            if (bytes == 0)
+                continue;
             const char* const begin = static_cast<const char*>(vector.iov_base);
-            scratch.insert(scratch.end(), begin, begin + vector.iov_len);
+            scratch.insert(scratch.end(), begin, begin + bytes);
+            if (scratch.size() == total)
+                break;
         }
     } catch (const std::exception&) {
         return false;
@@ -363,7 +369,7 @@ TransportResult TlsTransport::write(std::span<const char> in) noexcept {
         return TransportResult::ok(0);
 
     return write_through_ssl(ssl_, stalled_write_for(ssl_), StalledKind::Write, in.data(),
-                             in.size(), logger_);
+                             std::min(in.size(), kTlsWriteChunkBytes), logger_);
 }
 
 TransportResult TlsTransport::writev(std::span<const iovec> vectors) noexcept {
@@ -372,8 +378,11 @@ TransportResult TlsTransport::writev(std::span<const iovec> vectors) noexcept {
     ERIKSLUND_HTTP_ASSERT(vectors.size() <= kMaxWriteVectors);
 
     size_t total = 0;
-    for (const iovec& vector : vectors)
-        total += vector.iov_len;
+    for (const iovec& vector : vectors) {
+        total += std::min(vector.iov_len, kTlsWriteChunkBytes - total);
+        if (total == kTlsWriteChunkBytes)
+            break;
+    }
     if (total == 0)
         return TransportResult::ok(0);
 

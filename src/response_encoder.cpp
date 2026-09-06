@@ -241,4 +241,13 @@ EncodedResponse encode_response(const Request& request, const Response& response
     return EncodedResponse{.body = body, .suppress_body = suppress_body};
 }
 
+void reclaim_response_buffers(Buffer& output, std::string& compressed_body) {
+    output.clear();
+    output.compact_and_reclaim(kInitialBufferBytes);
+    if (compressed_body.capacity() > kInitialBufferBytes)
+        std::string{}.swap(compressed_body);
+    else
+        compressed_body.clear();
+}
+
 } // namespace erikslund::http::internal

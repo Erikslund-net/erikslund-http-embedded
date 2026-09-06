@@ -30,4 +30,7 @@ void apply_conditional_request(const Request& request, Response& response);
                                               const ResponseEncodingOptions& options, Buffer& head,
                                               std::string& compressed_body);
 
+// Call only after the write vectors no longer reference these buffers.
+void reclaim_response_buffers(Buffer& output, std::string& compressed_body);
+
 } // namespace erikslund::http::internal

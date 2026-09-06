@@ -366,9 +366,6 @@ void Server::run(const std::stop_token& stop_token) {
 void Server::stop() noexcept {
     if (state_ != nullptr)
         state_->request_stop();
-    for (const auto& reactor : reactors_)
-        if (reactor)
-            reactor->wake();
 }
 
 uint16_t Server::port() const noexcept {

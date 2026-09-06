@@ -19,8 +19,8 @@ RUN apt-get update \
     && apt-get purge -y abigail-tools python3-git \
     && rm -rf /var/lib/apt/lists/*
 
-ADD --checksum=sha256:dcc1f107cfa3be4094d306bc44b32907ae1331a0557809c16332e643678fe1df \
-    https://codeload.github.com/stephenberry/glaze/tar.gz/refs/tags/v8.2.0 \
+ADD --checksum=sha256:6a8f97f5cdb8df5c87f1b32710679585f3f1a577b67bb66150f2516072e00317 \
+    https://codeload.github.com/stephenberry/glaze/tar.gz/refs/tags/v8.3.0 \
     /tmp/glaze.tar.gz
 RUN mkdir /tmp/glaze \
     && tar -xzf /tmp/glaze.tar.gz --strip-components=1 -C /tmp/glaze \

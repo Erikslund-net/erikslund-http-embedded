@@ -120,14 +120,14 @@ else()
     else()
         FetchContent_Declare(
             glaze
-            URL https://codeload.github.com/stephenberry/glaze/tar.gz/refs/tags/v8.2.0
-            URL_HASH SHA256=dcc1f107cfa3be4094d306bc44b32907ae1331a0557809c16332e643678fe1df
+            URL https://codeload.github.com/stephenberry/glaze/tar.gz/refs/tags/v8.3.0
+            URL_HASH SHA256=6a8f97f5cdb8df5c87f1b32710679585f3f1a577b67bb66150f2516072e00317
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
         FetchContent_MakeAvailable(glaze)
         if(TARGET glaze::glaze)
             set(_glaze_found ON)
             set(ERIKSLUND_HTTP_GLAZE_VIA "fetched")
-            set(ERIKSLUND_HTTP_GLAZE_VERSION "8.2.0 (fetched)")
+            set(ERIKSLUND_HTTP_GLAZE_VERSION "8.3.0 (fetched)")
         endif()
     endif()
 endif()
