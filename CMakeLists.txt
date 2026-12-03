@@ -1,6 +1,6 @@
 # CMake 3.25 is the first release that accepts CXX_STANDARD 26.
 cmake_minimum_required(VERSION 3.31)
-project(erikslund_http VERSION 0.1.3 LANGUAGES CXX)
+project(erikslund_http VERSION 0.1.4 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(CMakePackageConfigHelpers)
