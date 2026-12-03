@@ -42,13 +42,12 @@ public:
     // Read once before the first pull; invalid values are omitted.
     [[nodiscard]] virtual std::string_view content_type() const noexcept = 0;
 
-    // Called serially on the owning reactor. Appends to out and never clears it.
+    // Runs serially on the reactor. Append to out without clearing it.
     [[nodiscard]] virtual Pull pull(std::string& out) = 0;
 
     virtual void on_attached(std::shared_ptr<StreamNotifier> notifier) = 0;
 
-    // Called once on the reactor thread, even when on_attached() was never called. The source must
-    // stop using its notifier before returning.
+    // Called once on the reactor, even if never attached. Stop using the notifier on return.
     virtual void on_detached() noexcept = 0;
 };
 
@@ -56,7 +55,8 @@ public:
 using HeaderMap = std::flat_map<std::string, std::string>;
 
 // A borrowed body must not point into the Response's owned string.
-using ResponseBody = std::variant<std::string, std::string_view>;
+using ResponseBody =
+    std::variant<std::string, std::string_view, std::shared_ptr<const std::string>>;
 
 // Assign fluent chains to values, not references.
 class Response {
@@ -67,6 +67,11 @@ public:
     [[nodiscard]] static Response html(std::string body, Status status = Status::Ok);
     [[nodiscard]] static Response json(std::string body, Status status = Status::Ok);
     [[nodiscard]] static Response prometheus(std::string body);
+    // Shares the body with every response holding it instead of copying it.
+    // A null body sends an empty one.
+    [[nodiscard]] static Response json(std::shared_ptr<const std::string> body,
+                                       Status status = Status::Ok);
+    [[nodiscard]] static Response prometheus(std::shared_ptr<const std::string> body);
     // Body must outlive the response.
     [[nodiscard]] static Response borrowed(std::string_view body, std::string_view content_type,
                                            Status status = Status::Ok);

@@ -1,5 +1,6 @@
 #include "erikslund/http/sse.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -19,6 +20,7 @@
 
 #include "erikslund/http/contracts.hpp"
 #include "erikslund/http/method.hpp"
+#include "erikslund/http/peer_address.hpp"
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
@@ -47,6 +49,12 @@ constexpr unsigned kOverflowsBeforeDisconnect = 4;
 constexpr int64_t kMillisecondsPerSecond = 1'000;
 
 using SharedFrame = std::shared_ptr<const std::string>;
+
+[[nodiscard]] std::optional<SourceKey> subscriber_source(const PeerAddress& peer) noexcept {
+    if (peer.is_unix)
+        return std::nullopt;
+    return peer.source_key();
+}
 
 void append_data_lines(std::string& frame, std::string_view payload) {
     size_t line_start = 0;
@@ -129,8 +137,8 @@ void append_event_name(std::string& frame, std::string_view event) {
 
 class SseSubscriber final : public StreamSource {
 public:
-    explicit SseSubscriber(const SseOptions& options)
-        : max_queued_bytes_(options.max_queued_bytes_per_subscriber),
+    SseSubscriber(const SseOptions& options, std::optional<SourceKey> source)
+        : source_(source), max_queued_bytes_(options.max_queued_bytes_per_subscriber),
           heartbeat_interval_(options.heartbeat_interval),
           last_write_(std::chrono::steady_clock::now()) {
         if (options.retry_hint > std::chrono::seconds::zero()) {
@@ -143,6 +151,8 @@ public:
     [[nodiscard]] std::string_view content_type() const noexcept override {
         return kEventStreamContentType;
     }
+
+    [[nodiscard]] const std::optional<SourceKey>& source() const noexcept { return source_; }
 
     [[nodiscard]] Pull pull(std::string& out) override {
         std::lock_guard lock(mutex_);
@@ -248,6 +258,8 @@ private:
         queued_bytes_ = 0;
     }
 
+    const std::optional<SourceKey> source_;
+
     mutable std::mutex mutex_;
     std::deque<SharedFrame> queue_;
     size_t queued_bytes_ = 0;
@@ -344,13 +356,14 @@ public:
             return probe;
         }
 
-        auto subscriber = std::make_shared<SseSubscriber>(options_);
+        auto subscriber =
+            std::make_shared<SseSubscriber>(options_, subscriber_source(request.peer()));
         {
             std::lock_guard lock(mutex_);
             if (!accepting_)
                 return Response::text(std::string(kChannelClosedBody), Status::ServiceUnavailable);
             prune_dead(subscribers_);
-            if (subscribers_.size() >= options_.max_subscribers) {
+            if (!make_room_for(subscriber->source())) {
                 Response busy =
                     Response::text(std::string(kSubscriberLimitBody), Status::ServiceUnavailable);
                 busy.header("Retry-After", std::to_string(options_.retry_hint.count()));
@@ -399,6 +412,68 @@ public:
     }
 
 private:
+    using Subscribers = std::vector<std::shared_ptr<SseSubscriber>>;
+
+    struct Victim {
+        Subscribers::iterator subscriber;
+        size_t source_holds = 0;
+    };
+
+    [[nodiscard]] bool make_room_for(const std::optional<SourceKey>& source) {
+        const size_t newcomer_holds = source.has_value() ? held_by(*source) : 0;
+        if (source.has_value() && newcomer_holds >= options_.max_subscribers_per_source)
+            return displace(oldest_of(*source));
+        if (subscribers_.size() < options_.max_subscribers)
+            return true;
+        const Victim victim = oldest_of_busiest_source();
+        if (victim.subscriber == subscribers_.end() || newcomer_holds >= victim.source_holds)
+            return false;
+        return displace(victim.subscriber);
+    }
+
+    [[nodiscard]] size_t held_by(const SourceKey& source) const noexcept {
+        return static_cast<size_t>(std::ranges::count_if(
+            subscribers_, [&source](const std::shared_ptr<SseSubscriber>& subscriber) {
+                return subscriber->source() == source;
+            }));
+    }
+
+    [[nodiscard]] Subscribers::iterator oldest_of(const SourceKey& source) noexcept {
+        return std::ranges::find_if(
+            subscribers_, [&source](const std::shared_ptr<SseSubscriber>& subscriber) {
+                return subscriber->source() == source;
+            });
+    }
+
+    [[nodiscard]] Victim oldest_of_busiest_source() {
+        std::vector<SourceKey> held;
+        held.reserve(subscribers_.size());
+        for (const std::shared_ptr<SseSubscriber>& subscriber : subscribers_)
+            if (const std::optional<SourceKey>& source = subscriber->source(); source.has_value())
+                held.push_back(*source);
+        std::ranges::sort(held);
+
+        Victim victim{subscribers_.end()};
+        for (auto candidate = subscribers_.begin(); candidate != subscribers_.end(); ++candidate) {
+            const std::optional<SourceKey>& source = (*candidate)->source();
+            if (!source.has_value())
+                continue;
+            const size_t holds = std::ranges::equal_range(held, *source).size();
+            // Strictly more, so among equally busy sources the oldest subscriber goes first.
+            if (holds > victim.source_holds)
+                victim = Victim{candidate, holds};
+        }
+        return victim;
+    }
+
+    [[nodiscard]] bool displace(Subscribers::iterator victim) noexcept {
+        if (victim == subscribers_.end())
+            return false;
+        (*victim)->begin_close();
+        subscribers_.erase(victim);
+        return true;
+    }
+
     void close_subscribers() noexcept {
         for (const std::shared_ptr<SseSubscriber>& subscriber : subscribers_)
             subscriber->begin_close();
@@ -407,7 +482,8 @@ private:
 
     SseOptions options_;
     mutable std::mutex mutex_;
-    std::vector<std::shared_ptr<SseSubscriber>> subscribers_;
+
+    Subscribers subscribers_;
     bool accepting_ = true;
 };
 

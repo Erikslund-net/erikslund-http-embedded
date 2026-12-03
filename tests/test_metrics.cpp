@@ -2,8 +2,12 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <format>
 #include <latch>
 #include <limits>
@@ -15,8 +19,10 @@
 
 #include "erikslund/http/metrics.hpp"
 #include "erikslund/http/server.hpp"
+#include "support/http_client.hpp"
 
 using namespace erikslund::http;
+using test::wait_until;
 
 namespace {
 
@@ -49,6 +55,13 @@ constexpr std::string_view kOkCode = "200";
 constexpr std::string_view kNotFoundCode = "404";
 constexpr std::string_view kServerErrorCode = "500";
 constexpr std::string_view kZoneValue = "north";
+
+constexpr double kFirstProducerValue = 1.0;
+constexpr double kSecondProducerValue = 2.0;
+constexpr std::chrono::milliseconds kRegistrationDuringScrapeBudget{2'000};
+// Time a replacement gets to return early before the test releases the producer it must wait for.
+constexpr std::chrono::milliseconds kEarlyReplacementWindow{250};
+constexpr std::chrono::microseconds kProducerDwell{200};
 
 constexpr std::string_view kHelpLinePrefix = "# HELP ";
 constexpr std::string_view kTypeLinePrefix = "# TYPE ";
@@ -117,6 +130,19 @@ constexpr std::string_view kHostileHelpText = "a\\b\"c\nd";
 constexpr std::string_view kEscapedHostileHelpText = "a\\\\b\"c\\nd";
 
 constexpr std::string_view kHelpTextImitatingMetadata = "see # HELP and # TYPE elsewhere";
+
+struct HelpRepair {
+    std::string_view written;
+    std::string_view exposed;
+};
+
+constexpr auto kHelpRepairs = std::to_array<HelpRepair>({
+    {"before\xFF" "after", "before\xEF\xBF\xBD" "after"},
+    {"x\xED\xA0\x80y", "x\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBDy"},
+    {"truncated \xE2\x82", "truncated \xEF\xBF\xBD\xEF\xBF\xBD"},
+    {"a\\b\xFF\n", "a\\\\b\xEF\xBF\xBD\\n"},
+    {"caf\xC3\xA9 \xE2\x9C\x93", "caf\xC3\xA9 \xE2\x9C\x93"},
+});
 
 constexpr std::string_view kNotANumberText = "NaN";
 constexpr std::string_view kPositiveInfinityText = "+Inf";
@@ -202,6 +228,18 @@ void register_filler_metrics(MetricsRegistry& registry, size_t count) {
             registry.gauge(std::format("filler_gauge_{}", index), std::string(kFillerHelp));
         filler_gauge.set(kFillerGaugeValue);
     }
+}
+
+// Records a throw in failed: an exception escaping a jthread would terminate the whole suite.
+template <class Body>
+[[nodiscard]] std::jthread guarded_thread(std::atomic<bool>& failed, Body body) {
+    return std::jthread([&failed, body = std::move(body)] {
+        try {
+            body();
+        } catch (const std::exception&) {
+            failed.store(true);
+        }
+    });
 }
 
 } // namespace
@@ -475,6 +513,21 @@ TEST_CASE("help_text_escapes_the_backslash_and_the_newline_and_leaves_the_quote_
                                            kEscapedHostileHelpText)));
     CHECK_MESSAGE(count_lines_starting_with(exposition, kHelpLinePrefix) == kOneMetadataLine,
                   "an unescaped newline in help text would split the document");
+}
+
+TEST_CASE("help_text_holding_invalid_utf8_is_exposed_with_each_bad_byte_replaced") {
+    for (const HelpRepair& repair : kHelpRepairs) {
+        CAPTURE(repair.written);
+        MetricsRegistry registry{std::string(kPrefix)};
+        Counter& requests =
+            registry.counter(std::string(kRequestsName), std::string(repair.written));
+        requests.increment();
+
+        const std::string exposition = registry.prometheus();
+        CHECK_MESSAGE(has_line(exposition, std::format("{}{} {}", kHelpLinePrefix,
+                                                       kRequestsSeriesName, repair.exposed)),
+                      "one invalid byte in help text makes Prometheus discard the whole scrape");
+    }
 }
 
 TEST_CASE("build_info_carries_the_version_as_a_label_and_the_value_one") {
@@ -773,6 +826,200 @@ TEST_CASE("the_series_limit_bounds_dynamic_label_cardinality") {
     CHECK(&registry.counter(std::string(kRequestsName), std::string(kRequestsHelp),
                             one_label(kCodeLabelName, kOkCode)) == &ok);
     CHECK(series_lines(registry.prometheus()).size() == kSeriesLimit);
+}
+
+TEST_CASE("registering a metric does not wait for a scrape stuck in a slow computed gauge") {
+    MetricsRegistry registry{std::string(kPrefix)};
+    std::latch producer_entered(1);
+    std::latch release_producer(1);
+    registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                      [&producer_entered, &release_producer] {
+                          producer_entered.count_down();
+                          release_producer.wait();
+                          return kFirstProducerValue;
+                      });
+
+    std::jthread scrape([&registry] { static_cast<void>(registry.prometheus()); });
+    producer_entered.wait();
+
+    std::atomic<bool> registered{false};
+    std::jthread registrar([&registry, &registered] {
+        static_cast<void>(registry.counter(std::string(kRequestsName), std::string(kRequestsHelp)));
+        registered.store(true);
+    });
+
+    const bool finished_during_scrape =
+        wait_until([&registered] { return registered.load(); }, kRegistrationDuringScrapeBudget);
+    release_producer.count_down();
+    registrar.join();
+    scrape.join();
+
+    CHECK_MESSAGE(finished_during_scrape,
+                  "the registry lock was held across sampling, so one scrape serialises every "
+                  "other scrape and registration behind it");
+}
+
+TEST_CASE("replacing a computed gauge during a scrape returns only once the old producer has "
+          "finished") {
+    MetricsRegistry registry{std::string(kPrefix)};
+    std::latch producer_entered(1);
+    std::latch release_producer(1);
+    std::atomic<bool> old_producer_running{false};
+    registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                      [&producer_entered, &release_producer, &old_producer_running] {
+                          old_producer_running.store(true);
+                          producer_entered.count_down();
+                          release_producer.wait();
+                          old_producer_running.store(false);
+                          return kFirstProducerValue;
+                      });
+
+    std::atomic<bool> thread_failed{false};
+    std::string first_exposition;
+    std::jthread scrape = guarded_thread(thread_failed, [&registry, &first_exposition] {
+        first_exposition = registry.prometheus();
+    });
+    producer_entered.wait();
+
+    std::atomic<bool> replaced{false};
+    std::atomic<bool> old_producer_running_at_return{false};
+    std::jthread replacer =
+        guarded_thread(thread_failed, [&registry, &replaced, &old_producer_running,
+                                       &old_producer_running_at_return] {
+            registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                              [] { return kSecondProducerValue; });
+            old_producer_running_at_return.store(old_producer_running.load());
+            replaced.store(true);
+        });
+
+    static_cast<void>(
+        wait_until([&replaced] { return replaced.load(); }, kEarlyReplacementWindow));
+    release_producer.count_down();
+    replacer.join();
+    scrape.join();
+
+    REQUIRE_FALSE(thread_failed.load());
+    CHECK_FALSE_MESSAGE(old_producer_running_at_return.load(),
+                        "gauge_fn returned while the old producer was still running, so its "
+                        "owner could be destroyed under it");
+    CHECK(first_exposition.contains(
+        std::format("{} {}\n", kUptimeSeriesName, kFirstProducerValue)));
+    CHECK(registry.prometheus().contains(
+        std::format("{} {}\n", kUptimeSeriesName, kSecondProducerValue)));
+}
+
+TEST_CASE("a replaced computed gauge never runs once gauge_fn has returned") {
+    MetricsRegistry registry{std::string(kPrefix)};
+    std::latch blocker_entered(1);
+    std::latch release_blocker(1);
+    registry.gauge_fn(std::string(kConnectionsName), std::string(kConnectionsHelp),
+                      [&blocker_entered, &release_blocker] {
+                          blocker_entered.count_down();
+                          release_blocker.wait();
+                          return kFirstProducerValue;
+                      });
+
+    std::atomic<bool> replaced{false};
+    std::atomic<bool> old_producer_ran_after_return{false};
+    registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                      [&replaced, &old_producer_ran_after_return] {
+                          if (replaced.load())
+                              old_producer_ran_after_return.store(true);
+                          return kFirstProducerValue;
+                      });
+
+    std::atomic<bool> thread_failed{false};
+    std::string exposition;
+    std::jthread scrape = guarded_thread(
+        thread_failed, [&registry, &exposition] { exposition = registry.prometheus(); });
+    blocker_entered.wait();
+
+    std::jthread replacer = guarded_thread(thread_failed, [&registry, &replaced] {
+        registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                          [] { return kSecondProducerValue; });
+        replaced.store(true);
+    });
+
+    static_cast<void>(
+        wait_until([&replaced] { return replaced.load(); }, kEarlyReplacementWindow));
+    release_blocker.count_down();
+    replacer.join();
+    scrape.join();
+
+    REQUIRE_FALSE(thread_failed.load());
+    CHECK_FALSE_MESSAGE(old_producer_ran_after_return.load(),
+                        "a scrape that listed the series before the replacement ran the old "
+                        "producer after gauge_fn returned");
+    CHECK(series_lines(exposition).size() == kTwoSeries);
+}
+
+TEST_CASE("a producer may replace computed gauges, its own included, in the middle of a scrape") {
+    MetricsRegistry registry{std::string(kPrefix)};
+    bool replaced = false;
+    bool old_producer_ran_after_return = false;
+    registry.gauge_fn(std::string(kConnectionsName), std::string(kConnectionsHelp),
+                      [&registry, &replaced] {
+                          if (!replaced) {
+                              registry.gauge_fn(std::string(kConnectionsName),
+                                                std::string(kConnectionsHelp),
+                                                [] { return kSecondProducerValue; });
+                              registry.gauge_fn(std::string(kUptimeName),
+                                                std::string(kUptimeHelp),
+                                                [] { return kSecondProducerValue; });
+                              replaced = true;
+                          }
+                          return kFirstProducerValue;
+                      });
+    registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                      [&replaced, &old_producer_ran_after_return] {
+                          if (replaced)
+                              old_producer_ran_after_return = true;
+                          return kFirstProducerValue;
+                      });
+
+    const std::string first_exposition = registry.prometheus();
+
+    CHECK_FALSE_MESSAGE(old_producer_ran_after_return,
+                        "the scrape ran a producer that another producer had already replaced");
+    CHECK(has_line(first_exposition,
+                   std::format("{} {}", kConnectionsSeriesName, kFirstProducerValue)));
+    CHECK(has_line(first_exposition,
+                   std::format("{} {}", kUptimeSeriesName, kSecondProducerValue)));
+    const std::string second_exposition = registry.prometheus();
+    CHECK(has_line(second_exposition,
+                   std::format("{} {}", kConnectionsSeriesName, kSecondProducerValue)));
+    CHECK(has_line(second_exposition,
+                   std::format("{} {}", kUptimeSeriesName, kSecondProducerValue)));
+}
+
+TEST_CASE("concurrent scrapes still run computed gauges one at a time") {
+    constexpr size_t kScrapingThreads = 4;
+    constexpr size_t kScrapesPerThread = 8;
+
+    MetricsRegistry registry{std::string(kPrefix)};
+    std::atomic<int> running{0};
+    std::atomic<bool> overlapped{false};
+    registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                      [&running, &overlapped] {
+                          if (running.fetch_add(1) != 0)
+                              overlapped.store(true);
+                          std::this_thread::sleep_for(kProducerDwell);
+                          running.fetch_sub(1);
+                          return kFirstProducerValue;
+                      });
+
+    {
+        std::vector<std::jthread> scrapers;
+        for (size_t index = 0; index < kScrapingThreads; ++index)
+            scrapers.emplace_back([&registry] {
+                for (size_t scrape = 0; scrape < kScrapesPerThread; ++scrape)
+                    static_cast<void>(registry.prometheus());
+            });
+    }
+
+    CHECK_MESSAGE(!overlapped.load(),
+                  "producers run one at a time, so one written without its own "
+                  "locking would race");
 }
 
 } // TEST_SUITE("metrics adversarial")

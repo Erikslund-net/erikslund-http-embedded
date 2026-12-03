@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -24,10 +25,12 @@
 
 #include "erikslund/http/cidr.hpp"
 #include "erikslund/http/contracts.hpp"
+#include "erikslund/http/json.hpp"
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/text.hpp"
 #include "erikslund/http/tls.hpp"
+#include "internal/request_budget.hpp"
 
 namespace erikslund::http {
 
@@ -75,18 +78,6 @@ constexpr unsigned char kAsciiDelete = 0x7F;
     return false;
 }
 
-[[nodiscard]] std::string_view cidr_error_text(CidrError error) noexcept {
-    switch (error) {
-    case CidrError::MalformedEntry:
-        return "expected ADDRESS or ADDRESS/PREFIX with exactly one '/'";
-    case CidrError::BadPrefixLength:
-        return "the prefix length must be 0..32 for IPv4 or 0..128 for IPv6";
-    case CidrError::BadAddress:
-        return "the address part parses as neither IPv4 nor IPv6";
-    }
-    return "the entry could not be parsed";
-}
-
 [[nodiscard]] std::optional<std::string> problem_with_tls(const TlsConfig& tls,
                                                           size_t listener_index) {
     if (tls.minimum_version != kTls13Name && tls.minimum_version != kTls12Name)
@@ -116,6 +107,10 @@ constexpr unsigned char kAsciiDelete = 0x7F;
         return std::format(
             "listeners[{}].tls.require_client_certificate needs a client_ca_file to verify against",
             listener_index);
+    if (!tls.client_crl_file.empty() && tls.client_ca_file.empty())
+        return std::format(
+            "listeners[{}].tls.client_crl_file needs a client_ca_file whose certificates it revokes",
+            listener_index);
     return std::nullopt;
 }
 
@@ -141,6 +136,17 @@ struct NamedByteLimit {
     if (config.max_connections_per_source == 0)
         return "max_connections_per_source is 0, which refuses every TCP source; there is no "
                "unlimited sentinel";
+    if (config.source_ipv4_prefix_bits == 0 ||
+        config.source_ipv4_prefix_bits > kMaxSourceIpv4PrefixBits)
+        return std::format("source_ipv4_prefix_bits is {}; it must be between 1 and {}",
+                           config.source_ipv4_prefix_bits, kMaxSourceIpv4PrefixBits);
+    if (config.source_ipv6_prefix_bits == 0 ||
+        config.source_ipv6_prefix_bits > kMaxSourceIpv6PrefixBits)
+        return std::format("source_ipv6_prefix_bits is {}; it must be between 1 and {}",
+                           config.source_ipv6_prefix_bits, kMaxSourceIpv6PrefixBits);
+    if (config.max_buffered_request_bytes == 0)
+        return "max_buffered_request_bytes is 0, which refuses every request that outgrows the "
+               "first 4 KiB of its buffer; there is no unlimited sentinel";
     if (config.max_requests_per_connection == 0)
         return "max_requests_per_connection is 0, which closes a connection before answering it; "
                "there is no unlimited sentinel";
@@ -149,6 +155,7 @@ struct NamedByteLimit {
 
     const std::array timeouts{
         NamedTimeout{"handshake_timeout_ms", config.handshake_timeout_ms},
+        NamedTimeout{"first_byte_timeout_ms", config.first_byte_timeout_ms},
         NamedTimeout{"header_timeout_ms", config.header_timeout_ms},
         NamedTimeout{"body_timeout_ms", config.body_timeout_ms},
         NamedTimeout{"write_timeout_ms", config.write_timeout_ms},
@@ -183,6 +190,14 @@ struct NamedByteLimit {
                            "({}), and the target is part of the request line",
                            config.limits.max_target_bytes, config.limits.max_request_line_bytes);
 
+    if (!internal::budget_can_ever_grant_body(config.limits.max_body_bytes,
+                                              config.max_buffered_request_bytes))
+        return std::format("limits.max_body_bytes ({}) is more than max_buffered_request_bytes "
+                           "({}) can ever grant: a request is charged for its head and body "
+                           "together beyond the first 4 KiB of its buffer, so even the shortest "
+                           "request carrying such a body would get a 503 on every retry",
+                           config.limits.max_body_bytes, config.max_buffered_request_bytes);
+
     std::vector<std::string> endpoints;
     endpoints.reserve(config.listeners.size());
     for (size_t index = 0; index < config.listeners.size(); ++index) {
@@ -209,9 +224,8 @@ struct NamedByteLimit {
                 ? std::format("{}:{}", listener.bind_address, listener.port)
                 : std::format("unix:{}", listener.unix_socket_path);
         if (std::ranges::contains(endpoints, endpoint))
-            return std::format("listeners[{}] repeats the endpoint {}; with reuse_port the "
-                               "duplicate binds successfully and silently takes a share of the "
-                               "traffic instead of failing",
+            return std::format("listeners[{}] repeats the endpoint {}; one server cannot listen "
+                               "on an endpoint twice",
                                index, endpoint);
         endpoints.push_back(std::move(endpoint));
     }
@@ -221,7 +235,7 @@ struct NamedByteLimit {
         const auto parsed = CidrAllowList::parse(single);
         if (!parsed)
             return std::format("allow_cidrs entry \"{}\" is invalid: {}", entry,
-                               cidr_error_text(parsed.error()));
+                               cidr_error_message(parsed.error()));
     }
 
     if (has_control_character(config.server_header))
@@ -239,6 +253,7 @@ struct NamedByteLimit {
     tls.minimum_version =
         config.minimum_version == kTls12Name ? TlsVersion::Tls12 : TlsVersion::Tls13;
     tls.client_ca_file = config.client_ca_file;
+    tls.client_crl_file = config.client_crl_file;
     tls.require_client_certificate = config.require_client_certificate;
     tls.alpn_protocols = config.alpn_protocols;
     tls.group_list = config.group_list;
@@ -300,6 +315,155 @@ void log_config_problem(std::string_view subject, std::string_view detail) noexc
     }
 }
 
+struct StrictJsonOptions : glz::opts {
+    bool validate_trailing_whitespace = true;
+};
+
+template <class Target>
+[[nodiscard]] glz::error_ctx read_document(ConfigFormat format, Target& target,
+                                           const std::string& text) {
+    if (format == ConfigFormat::Yaml)
+        return glz::read_yaml(target, text);
+    return glz::read<StrictJsonOptions{}>(target, text);
+}
+
+template <class Config>
+class RepeatedKeyDetector;
+
+template <class Field>
+struct RepeatedKeyChecked {
+    using type = Field;
+};
+
+template <glz::reflectable Config>
+struct RepeatedKeyChecked<Config> {
+    using type = RepeatedKeyDetector<Config>;
+};
+
+template <glz::reflectable Config>
+struct RepeatedKeyChecked<std::vector<Config>> {
+    using type = std::vector<RepeatedKeyDetector<Config>>;
+};
+
+// Duplicate detection must use the same Glaze reader as loading.
+template <class Config>
+class RepeatedKeyDetector {
+    static constexpr size_t kFieldCount = glz::reflect<Config>::size;
+    using FieldIndexes = std::make_index_sequence<kFieldCount>;
+
+    template <size_t Index>
+    using CheckedField = typename RepeatedKeyChecked<glz::field_t<Config, Index>>::type;
+
+    using Fields = decltype([]<size_t... Index>(std::index_sequence<Index...>) {
+        return std::tuple<CheckedField<Index>...>{};
+    }(FieldIndexes{}));
+
+    template <size_t Index>
+    [[nodiscard]] CheckedField<Index>& field_being_read() noexcept {
+        if (field_was_read_[Index] && repeated_key_.empty())
+            repeated_key_ = glz::reflect<Config>::keys[Index];
+        field_was_read_[Index] = true;
+        return std::get<Index>(fields_);
+    }
+
+    template <class Field>
+    [[nodiscard]] static std::string_view repeated_key_in(const Field&) noexcept {
+        return {};
+    }
+
+    template <class Nested>
+    [[nodiscard]] static std::string_view repeated_key_in(
+        const RepeatedKeyDetector<Nested>& nested) noexcept {
+        return nested.repeated_key();
+    }
+
+    template <class Nested>
+    [[nodiscard]] static std::string_view repeated_key_in(
+        const std::vector<RepeatedKeyDetector<Nested>>& elements) noexcept {
+        for (const RepeatedKeyDetector<Nested>& element : elements)
+            if (const std::string_view repeated = element.repeated_key(); !repeated.empty())
+                return repeated;
+        return {};
+    }
+
+public:
+    struct glaze {
+        static constexpr auto value = []<size_t... Index>(std::index_sequence<Index...>) {
+            return std::apply(
+                [](const auto&... entries) { return glz::object(entries...); },
+                std::tuple_cat(std::tuple{
+                    glz::reflect<Config>::keys[Index],
+                    [](RepeatedKeyDetector& detector) -> CheckedField<Index>& {
+                        return detector.template field_being_read<Index>();
+                    }}...));
+        }(FieldIndexes{});
+    };
+
+    [[nodiscard]] std::string_view repeated_key() const noexcept {
+        if (!repeated_key_.empty())
+            return repeated_key_;
+        const auto repeats_in_fields = std::apply(
+            [](const auto&... fields) { return std::array{repeated_key_in(fields)...}; }, fields_);
+        const auto repeat = std::ranges::find_if(
+            repeats_in_fields, [](std::string_view key) { return !key.empty(); });
+        return repeat == repeats_in_fields.end() ? std::string_view{} : *repeat;
+    }
+
+private:
+    Fields fields_{};
+    std::array<bool, kFieldCount> field_was_read_{};
+    std::string_view repeated_key_{};
+};
+
+constexpr std::string_view kYamlDocumentEndMarker = "...";
+constexpr std::string_view kYamlLineSpace = " \t";
+constexpr std::string_view kYamlLineBreaks = "\r\n";
+constexpr char kYamlCommentIntroducer = '#';
+
+// Glaze stops at the first YAML document boundary.
+[[nodiscard]] bool yaml_ends_with_first_document(std::string_view text,
+                                                 size_t document_end) noexcept {
+    bool end_marker_seen = false;
+    size_t line_start = document_end;
+    while (line_start < text.size()) {
+        // Glaze also ends comments at a bare carriage return.
+        const size_t line_break = text.find_first_of(kYamlLineBreaks, line_start);
+        const size_t line_end = line_break == std::string_view::npos ? text.size() : line_break;
+        std::string_view line = text.substr(line_start, line_end - line_start);
+
+        if (!end_marker_seen && line.starts_with(kYamlDocumentEndMarker)) {
+            line.remove_prefix(kYamlDocumentEndMarker.size());
+            if (!line.empty() && !kYamlLineSpace.contains(line.front()))
+                return false;
+            end_marker_seen = true;
+        }
+
+        const size_t content = line.find_first_not_of(kYamlLineSpace);
+        if (content != std::string_view::npos && line[content] != kYamlCommentIntroducer)
+            return false;
+        line_start = line_end + 1;
+    }
+    return true;
+}
+
+[[nodiscard]] std::optional<std::string> problem_with_document_structure(ConfigFormat format,
+                                                                         const std::string& text,
+                                                                         size_t document_end) {
+    if (format == ConfigFormat::Yaml && !yaml_ends_with_first_document(text, document_end))
+        return "content follows the first YAML document; only an end marker and comments may "
+               "follow it, because anything else would be silently ignored";
+
+    RepeatedKeyDetector<ServerConfig> keys;
+    if (const glz::error_ctx read_error = read_document(format, keys, text))
+        return std::format("the keys could not be checked for repeats: {}",
+                           glz::format_error(read_error, text));
+    if (const std::string_view repeated = keys.repeated_key(); !repeated.empty())
+        return std::format("the key \"{}\" appears more than once in one mapping; the later value "
+                           "would silently replace the earlier one",
+                           repeated);
+    return std::nullopt;
+}
+
 [[nodiscard]] std::expected<std::string, std::string> read_whole_file(
     const std::filesystem::path& path)
     ERIKSLUND_HTTP_POST(result: !result.has_value() || result->size() <= kMaxConfigFileBytes) {
@@ -354,16 +518,19 @@ std::expected<ServerConfig, ConfigError> load_config(const std::filesystem::path
         return std::unexpected(ConfigError::Unreadable);
     }
 
+    const ConfigError malformed =
+        *format == ConfigFormat::Yaml ? ConfigError::MalformedYaml : ConfigError::MalformedJson;
+
     ServerConfig config;
-    glz::error_ctx parse_error{};
-    if (*format == ConfigFormat::Yaml)
-        parse_error = glz::read_yaml(config, *text);
-    else
-        parse_error = glz::read_json(config, *text);
+    const glz::error_ctx parse_error = read_document(*format, config, *text);
     if (parse_error) {
         log_config_problem(subject, glz::format_error(parse_error, *text));
-        return std::unexpected(*format == ConfigFormat::Yaml ? ConfigError::MalformedYaml
-                                                             : ConfigError::MalformedJson);
+        return std::unexpected(malformed);
+    }
+
+    if (const auto problem = problem_with_document_structure(*format, *text, parse_error.count)) {
+        log_config_problem(subject, *problem);
+        return std::unexpected(malformed);
     }
 
     if (const auto problem = first_problem_with(config)) {
@@ -389,10 +556,11 @@ std::expected<std::string, ConfigError> dump_config(const ServerConfig& config,
     }
 
     std::string buffer;
-    if (glz::write<glz::opts{.prettify = true}>(config, buffer)) {
+    if (glz::write<kPrettyJsonWriteOptions>(config, buffer)) {
         log_config_problem("dump", "the configuration could not be written as JSON");
         return std::unexpected(ConfigError::MalformedJson);
     }
+    replace_invalid_utf8(buffer);
     return buffer;
 }
 
@@ -422,9 +590,13 @@ ServerOptions to_options(const ServerConfig& config) {
 
     options.max_connections = config.max_connections;
     options.max_connections_per_source = config.max_connections_per_source;
+    options.source_ipv4_prefix_bits = config.source_ipv4_prefix_bits;
+    options.source_ipv6_prefix_bits = config.source_ipv6_prefix_bits;
+    options.max_buffered_request_bytes = config.max_buffered_request_bytes;
     options.max_requests_per_connection = config.max_requests_per_connection;
 
     options.handshake_timeout = std::chrono::milliseconds{config.handshake_timeout_ms};
+    options.first_byte_timeout = std::chrono::milliseconds{config.first_byte_timeout_ms};
     options.header_timeout = std::chrono::milliseconds{config.header_timeout_ms};
     options.body_timeout = std::chrono::milliseconds{config.body_timeout_ms};
     options.write_timeout = std::chrono::milliseconds{config.write_timeout_ms};

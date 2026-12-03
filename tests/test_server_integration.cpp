@@ -1,10 +1,12 @@
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -17,11 +19,13 @@
 #include <doctest/doctest.h>
 
 #include "erikslund/http/metrics.hpp"
+#include "erikslund/http/observability.hpp"
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/sse.hpp"
+#include "internal/connection.hpp"
 #include "support/test_client.hpp"
 
 namespace erikslund::http {
@@ -88,6 +92,44 @@ constexpr std::string_view kMetricsHelpText = "read back by the connection-accou
 
 constexpr size_t kHeldConnectionCount = 5;
 
+constexpr int kInternalServerErrorStatus = 500;
+constexpr std::string_view kThrowingPath = "/boom";
+constexpr std::string_view kApplicationFailureText = "the database exploded";
+
+constexpr int kNonStandardException = 7;
+constexpr std::string_view kNonStandardExceptionReport = "not a std::exception";
+
+constexpr std::string_view kThrowingGaugeName = "exploding";
+constexpr std::string_view kThrowingGaugeHelp = "throws whenever it is sampled";
+
+constexpr std::chrono::milliseconds kTimeoutCeiling{std::numeric_limits<uint32_t>::max()};
+constexpr std::chrono::milliseconds kSmallestTimeoutStep{1};
+static_assert(kMaxTimeout == kTimeoutCeiling,
+              "ServerOptions must accept exactly what the config loader can express");
+
+constexpr size_t kBlockingBodyBytes = 16'777'216;
+constexpr std::string_view kNumberedRoute = "/numbered";
+constexpr std::string_view kOctetStreamContentType = "application/octet-stream";
+
+constexpr size_t kNumberedRecordBytes = 16;
+
+constexpr int kSlowReaderReceiveBufferBytes = 65'536;
+constexpr std::chrono::milliseconds kLetTheResponseBlock{200};
+constexpr std::chrono::milliseconds kUnhurriedWriteTimeout{60'000};
+constexpr std::chrono::milliseconds kBlockedResponseBound{60'000};
+
+constexpr std::string_view kSequenceRoute = "/sequence";
+constexpr std::string_view kSequenceParameter = "n";
+constexpr size_t kPipelineTurnsDeep = 3;
+
+using TimeoutField = std::chrono::milliseconds ServerOptions::*;
+constexpr std::array<TimeoutField, 8> kEveryTimeoutField{
+    &ServerOptions::handshake_timeout, &ServerOptions::first_byte_timeout,
+    &ServerOptions::header_timeout,    &ServerOptions::body_timeout,
+    &ServerOptions::write_timeout,     &ServerOptions::keep_alive_idle,
+    &ServerOptions::request_deadline,  &ServerOptions::stream_idle_timeout,
+};
+
 [[nodiscard]] Router make_test_router() {
     Router router;
     router.get("/hello", [](const Request&) { return Response::text(std::string(kHelloBody)); });
@@ -117,6 +159,47 @@ constexpr size_t kHeldConnectionCount = 5;
         return answer;
     });
     return router;
+}
+
+[[nodiscard]] const std::string& numbered_body() {
+    static const std::string body = [] {
+        std::string records;
+        records.reserve(kBlockingBodyBytes);
+        for (size_t index = 0; records.size() < kBlockingBodyBytes; ++index)
+            records += std::format("{:0{}}\n", index, kNumberedRecordBytes - 1);
+        return records;
+    }();
+    return body;
+}
+
+[[nodiscard]] Router backpressure_router() {
+    Router router = make_test_router();
+    router.get(kNumberedRoute, [](const Request&) {
+        return Response::borrowed(numbered_body(), kOctetStreamContentType);
+    });
+    router.get(kSequenceRoute, [](const Request& request) {
+        return Response::text(std::string(request.query_param(kSequenceParameter).value_or("")));
+    });
+    return router;
+}
+
+[[nodiscard]] ServerOptions unhurried_writer_options() {
+    ServerOptions options = loopback_options();
+    options.write_timeout = kUnhurriedWriteTimeout;
+    return options;
+}
+
+void check_numbered_body_intact(const HttpResponse& response) {
+    const std::string& expected = numbered_body();
+    CHECK(response.status_code == kOkStatus);
+    CHECK(response.complete);
+    CHECK(response.header_value("Content-Length") == std::to_string(expected.size()));
+    const auto first_difference = static_cast<size_t>(
+        std::ranges::mismatch(response.body, expected).in1 - response.body.begin());
+    const bool intact = response.body == expected;
+    CHECK_MESSAGE(intact,
+                  std::format("{} of {} body bytes arrived and the first wrong one is at offset {}",
+                              response.body.size(), expected.size(), first_difference));
 }
 
 [[nodiscard]] std::vector<std::string> field_names_except(const HttpResponse& response,
@@ -436,6 +519,74 @@ TEST_CASE("answers_two_pipelined_requests_in_order_on_one_write") {
     CHECK_MESSAGE(second->body == kHtmlBody, "pipelined responses must arrive in request order");
 }
 
+TEST_CASE("a response far larger than the socket buffers reaches a slow reader intact") {
+    const auto fixture = started_test_server(backpressure_router(), unhurried_writer_options());
+
+    TestClient reader;
+    reader.limit_receive_buffer(kSlowReaderReceiveBufferBytes);
+    REQUIRE(reader.connect(fixture->port()));
+    REQUIRE(reader.send_raw(simple_request("GET", kNumberedRoute)));
+    std::this_thread::sleep_for(kLetTheResponseBlock);
+
+    const std::optional<HttpResponse> response = reader.read_response(kBlockedResponseBound);
+    REQUIRE_MESSAGE(response.has_value(), "a response that blocked on its reader never resumed");
+    check_numbered_body_intact(*response);
+
+    const std::optional<HttpResponse> next = reader.request(simple_request("GET", "/hello"));
+    REQUIRE_MESSAGE(next.has_value(),
+                    "the connection was unusable after a response that blocked, so bytes beyond "
+                    "its body followed it or it never finished");
+    CHECK(next->status_code == kOkStatus);
+    CHECK(next->body == kHelloBody);
+}
+
+TEST_CASE("a request pipelined behind a response that blocked is answered once that response is "
+          "out") {
+    const auto fixture = started_test_server(backpressure_router(), unhurried_writer_options());
+
+    TestClient reader;
+    reader.limit_receive_buffer(kSlowReaderReceiveBufferBytes);
+    REQUIRE(reader.connect(fixture->port()));
+    REQUIRE(reader.send_raw(simple_request("GET", kNumberedRoute) +
+                            simple_request("GET", "/hello")));
+    std::this_thread::sleep_for(kLetTheResponseBlock);
+
+    const std::optional<HttpResponse> blocked = reader.read_response(kBlockedResponseBound);
+    REQUIRE_MESSAGE(blocked.has_value(), "a response that blocked on its reader never resumed");
+    check_numbered_body_intact(*blocked);
+
+    const std::optional<HttpResponse> behind = reader.read_response();
+    REQUIRE_MESSAGE(behind.has_value(),
+                    "the request already sitting in the server's read buffer behind the blocked "
+                    "response was never served, and the socket will not report it again");
+    CHECK(behind->status_code == kOkStatus);
+    CHECK(behind->body == kHelloBody);
+}
+
+TEST_CASE("every request of a pipeline deeper than one turn allows is answered in order") {
+    const auto fixture = started_test_server(backpressure_router());
+    const size_t depth = kPipelineTurnsDeep * internal::kMaxPipelinedRequestsPerStep;
+
+    std::string pipeline;
+    for (size_t index = 0; index < depth; ++index)
+        pipeline += simple_request(
+            "GET", std::format("{}?{}={}", kSequenceRoute, kSequenceParameter, index));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    REQUIRE(client.send_raw(pipeline));
+
+    for (size_t index = 0; index < depth; ++index) {
+        CAPTURE(index);
+        const std::optional<HttpResponse> response = client.read_response();
+        REQUIRE_MESSAGE(response.has_value(),
+                        "a request beyond one turn's share of the pipeline was left in the read "
+                        "buffer, where the socket will never report it again");
+        CHECK(response->status_code == kOkStatus);
+        CHECK(response->body == std::to_string(index));
+    }
+}
+
 TEST_CASE("sends_the_default_security_headers_on_every_response") {
     const auto fixture = started_test_server(make_test_router());
 
@@ -507,7 +658,7 @@ TEST_CASE("answers_a_non_matching_if_none_match_with_the_full_200_body") {
 }
 
 TEST_CASE("a_matching_if_none_match_never_rewrites_an_unsafe_method_after_its_handler_runs") {
-    unsigned calls = 0;
+    std::atomic<unsigned> calls{0};
     Router router;
     router.post("/etagged-write", [&calls](const Request&) {
         ++calls;
@@ -524,7 +675,7 @@ TEST_CASE("a_matching_if_none_match_never_rewrites_an_unsafe_method_after_its_ha
     REQUIRE(response.has_value());
     CHECK(response->status_code == kOkStatus);
     CHECK(response->body == "write completed\n");
-    CHECK_MESSAGE(calls == 1,
+    CHECK_MESSAGE(calls.load() == 1,
                   "an unsafe handler owns precondition evaluation before it mutates state");
 }
 
@@ -661,6 +812,22 @@ TEST_CASE("reports_is_secure_as_false_on_a_plaintext_listener") {
                   "HSTS on a cleartext response is a promise the listener cannot keep");
 }
 
+TEST_CASE("a_handler_sees_the_address_and_port_of_the_peer_that_connected") {
+    Router router;
+    router.get("/peer", [](const Request& request) {
+        return Response::text(request.peer().to_string());
+    });
+    const auto fixture = started_test_server(std::move(router));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::optional<HttpResponse> response = client.request(simple_request("GET", "/peer"));
+    REQUIRE(response.has_value());
+    REQUIRE(client.local_port() != 0);
+    CHECK_MESSAGE(response->body == std::format("{}:{}", test::kLoopbackIpv4, client.local_port()),
+                  "handlers log and authorize by peer(), so it has to name the real client");
+}
+
 TEST_CASE("answers_a_pipelined_request_that_follows_a_body_delivered_in_a_second_write") {
     const auto fixture = started_test_server(make_test_router());
 
@@ -792,6 +959,163 @@ TEST_CASE("connections_active_returns_to_zero_when_a_server_is_destroyed_holding
                   std::format("{} connections were open when the Server was destroyed and the "
                               "gauge still reports {} of them",
                               kHeldConnectionCount, active.value()));
+}
+
+TEST_CASE("start refuses a timeout above the ceiling that deadline arithmetic can represent") {
+    for (const TimeoutField field : kEveryTimeoutField) {
+        for (const std::chrono::milliseconds excessive :
+             {kTimeoutCeiling + kSmallestTimeoutStep, std::chrono::milliseconds::max()}) {
+            ServerOptions options = loopback_options();
+            options.*field = excessive;
+            TestServer fixture(make_test_router(), std::move(options));
+            CHECK_THROWS_AS(fixture.start(), ServerError);
+        }
+    }
+}
+
+TEST_CASE("start refuses a source prefix or a buffered byte budget that cannot be honoured") {
+    ServerOptions options = loopback_options();
+    SUBCASE("an IPv4 prefix of nothing") { options.source_ipv4_prefix_bits = 0; }
+    SUBCASE("an IPv4 prefix longer than an address") {
+        options.source_ipv4_prefix_bits = kMaxSourceIpv4PrefixBits + 1;
+    }
+    SUBCASE("an IPv6 prefix of nothing") { options.source_ipv6_prefix_bits = 0; }
+    SUBCASE("an IPv6 prefix longer than an address") {
+        options.source_ipv6_prefix_bits = kMaxSourceIpv6PrefixBits + 1;
+    }
+    SUBCASE("a budget of nothing") { options.max_buffered_request_bytes = 0; }
+
+    TestServer fixture(make_test_router(), std::move(options));
+    CHECK_THROWS_AS(fixture.start(), ServerError);
+}
+
+TEST_CASE("every timeout set to the ceiling still leaves a server that answers") {
+    ServerOptions options = loopback_options();
+    for (const TimeoutField field : kEveryTimeoutField)
+        options.*field = kTimeoutCeiling;
+    const auto fixture = started_test_server(make_test_router(), std::move(options));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::optional<HttpResponse> response = client.request(simple_request("GET", "/hello"));
+    REQUIRE(response.has_value());
+    CHECK(response->status_code == kOkStatus);
+}
+
+TEST_CASE("an exception escaping application code reaches the operator log and not the peer") {
+    Router router;
+    std::string_view expected_source;
+
+    SUBCASE("a route handler") {
+        router.get(kThrowingPath, [](const Request&) -> Response {
+            throw std::runtime_error(std::string(kApplicationFailureText));
+        });
+        expected_source = kThrowingPath;
+    }
+    SUBCASE("middleware") {
+        router.use([](const Request&) -> std::optional<Response> {
+            throw std::runtime_error(std::string(kApplicationFailureText));
+        });
+        expected_source = "middleware";
+    }
+    SUBCASE("the fallback handler") {
+        router.fallback([](const Request&) -> Response {
+            throw std::runtime_error(std::string(kApplicationFailureText));
+        });
+        expected_source = "fallback";
+    }
+
+    const auto fixture = started_test_server(std::move(router));
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::optional<HttpResponse> response =
+        client.request(simple_request("GET", kThrowingPath));
+    REQUIRE(response.has_value());
+    CHECK(response->status_code == kInternalServerErrorStatus);
+    CHECK_MESSAGE(!response->body.contains(kApplicationFailureText),
+                  "the exception text is internal detail and must not reach the peer");
+
+    CHECK_MESSAGE(fixture->log().contains(LogLevel::Error, kApplicationFailureText),
+                  std::format("the operator log never saw the exception text:\n{}",
+                              joined_log(fixture->log())));
+    CHECK_MESSAGE(fixture->log().contains(LogLevel::Error, expected_source),
+                  std::format("the log line does not say what threw:\n{}",
+                              joined_log(fixture->log())));
+}
+
+TEST_CASE("an exception from an observability callback reaches the operator log") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    ObservabilityOptions observability;
+    std::string_view target;
+
+    SUBCASE("a health predicate") {
+        observability.healthy = []() -> bool {
+            throw std::runtime_error(std::string(kApplicationFailureText));
+        };
+        target = "/healthz";
+    }
+    SUBCASE("a status page factory") {
+        observability.status_page = []() -> StatusPage {
+            throw std::runtime_error(std::string(kApplicationFailureText));
+        };
+        target = "/status";
+    }
+    SUBCASE("a computed gauge scraped as text") {
+        observability.metrics = &registry;
+        registry.gauge_fn(kThrowingGaugeName, std::string(kThrowingGaugeHelp), []() -> double {
+            throw std::runtime_error(std::string(kApplicationFailureText));
+        });
+        target = "/metrics";
+    }
+    SUBCASE("a computed gauge scraped as json") {
+        observability.metrics = &registry;
+        registry.gauge_fn(kThrowingGaugeName, std::string(kThrowingGaugeHelp), []() -> double {
+            throw std::runtime_error(std::string(kApplicationFailureText));
+        });
+        target = "/metrics.json";
+    }
+
+    Router router;
+    mount_observability(router, std::move(observability));
+    const auto fixture = started_test_server(std::move(router));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::optional<HttpResponse> response = client.request(simple_request("GET", target));
+    REQUIRE(response.has_value());
+    CHECK(response->status_code == kInternalServerErrorStatus);
+    CHECK_MESSAGE(fixture->log().contains(LogLevel::Error, kApplicationFailureText),
+                  std::format("the operator log never saw the exception text:\n{}",
+                              joined_log(fixture->log())));
+}
+
+TEST_CASE("an exception that is not a std::exception is still reported with its source") {
+    Router router;
+    std::string_view expected_source;
+
+    SUBCASE("a route handler") {
+        router.get(kThrowingPath, [](const Request&) -> Response { throw kNonStandardException; });
+        expected_source = kThrowingPath;
+    }
+    SUBCASE("middleware") {
+        router.use([](const Request&) -> std::optional<Response> { throw kNonStandardException; });
+        expected_source = "middleware";
+    }
+
+    const auto fixture = started_test_server(std::move(router));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::optional<HttpResponse> response =
+        client.request(simple_request("GET", kThrowingPath));
+    REQUIRE(response.has_value());
+    CHECK(response->status_code == kInternalServerErrorStatus);
+    CHECK_MESSAGE(fixture->log().contains(LogLevel::Error, kNonStandardExceptionReport),
+                  std::format("an exception with no text was never reported:\n{}",
+                              joined_log(fixture->log())));
+    CHECK_MESSAGE(fixture->log().contains(LogLevel::Error, expected_source),
+                  std::format("an exception with no text still has to name what threw it:\n{}",
+                              joined_log(fixture->log())));
 }
 
 } // namespace erikslund::http

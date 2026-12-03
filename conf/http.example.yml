@@ -1,11 +1,7 @@
 # yaml-language-server: $schema=./http.schema.json
-#
-# Reference configuration with every ServerConfig key set to its default.
-# Regenerate the schema with scripts/generate-config-schema.sh after changing ServerConfig.
-# The schema aids editors; loader validation remains authoritative.
-# Files are selected by extension (.yml, .yaml, or .json), and unknown keys are errors.
-# Omitted keys keep these defaults. Copy this file for deployments; do not edit it in place.
-# See http.tls.example.yml for a compact two-listener LAN configuration.
+# Copy for deployments. Omitted keys keep these defaults.
+# Supports .yml, .yaml and .json; rejects unknown or duplicate keys and trailing documents.
+# Regenerate the schema with scripts/generate-config-schema.sh.
 
 # One entry per socket. An empty list defaults to plaintext on "::1" port 7777.
 listeners:
@@ -32,8 +28,13 @@ listeners:
       # Accepted values: "1.3" and "1.2".
       minimum_version: "1.3"
 
-      # A non-empty PEM CA bundle enables client-certificate verification.
+      # PEM CAs for client verification. Put CRLs in client_crl_file.
+      # Open connections end after their current response on reload, or on chain or CRL expiry.
       client_ca_file: ""
+
+      # PEM CRLs; requires client_ca_file and a current CRL for every CA in the chain.
+      # Reload before expiry: a stale CRL ends authenticated connections and refuses new ones.
+      client_crl_file: ""
 
       # Requires client_ca_file and rejects clients without a valid certificate.
       require_client_certificate: false
@@ -41,13 +42,16 @@ listeners:
       # Only http/1.1 is supported; other protocols are rejected during loading.
       alpn_protocols: "http/1.1"
 
-      # Empty uses OpenSSL's group list, including its preferred post-quantum hybrid.
+      # Empty prefers X25519MLKEM768, then X25519 and P-256.
+      # An OpenSSL built without ML-KEM skips the hybrid and logs a warning.
       group_list: ""
 
-      # Ticket keys rotate within the server.
+      # Keys rotate on reload or restart. Client-chain and CRL expiry also end resumption.
+      # Tickets govern new connections only; client_ca_file bounds the open ones.
       session_tickets: true
 
-      # Keep disabled unless every route is safe to replay.
+      # Advertises 16 KiB but does not serve 0-RTT. Tickets become single-use.
+      # Ignored with client_ca_file.
       early_data: false
 
       # Enables SSL_OP_ENABLE_KTLS where the platform supports it.
@@ -73,28 +77,51 @@ limits:
   # Bytes; minimum 1 and no greater than max_request_line_bytes. Excess returns 414.
   max_target_bytes: 2048
 
-  # Bytes; 0 rejects all request bodies. Excess returns 413.
+  # Bytes; 0 rejects all bodies. Excess returns 413.
   max_body_bytes: 1048576
 
-# Process-wide across every reactor. Connections beyond the cap are immediately closed.
+# Shared by all reactors. At capacity, displaces a peer silent for first_byte_timeout_ms first,
+# then the busiest source's oldest idle connection, and last a close its peer is still taking.
+# Reserves up to four slots (at most 1/4) for loopback and Unix peers.
+# Response memory: about this x (largest response + kernel send queue up to tcp_wmem max).
+# /metrics counts once per cache window that still has a scrape held.
 max_connections: 512
 
-# Per TCP source address. Unix-domain peers use only the process-wide cap.
+# At its TCP source limit, a peer displaces only its own source's connections, silent peers first
+# and a close still being taken last. A write its peer keeps acknowledging is never displaced.
 max_connections_per_source: 64
+
+source_ipv4_prefix_bits: 32
+
+# The default /64 gives every host on an IPv6 LAN one shared allowance.
+source_ipv6_prefix_bits: 64
+
+# Bytes past each connection's first 4 KiB; minimum 1; must fit the largest body and shortest head.
+# When full, requests lagging their deadline give way (408) from the source holding the most, if
+# the newcomer's would still hold less; otherwise 503. Leave memory for connections and handlers.
+max_buffered_request_bytes: 67108864
 
 # Requests served before a keep-alive connection is closed.
 max_requests_per_connection: 100
 
 # Timeouts are milliseconds and must be greater than zero.
 handshake_timeout_ms: 5000
+
+# Peer silence allowed: no first request byte closes, counted from accept or the TLS handshake;
+# a response or close left unacknowledged this long is displaced first.
+first_byte_timeout_ms: 2000
 header_timeout_ms: 5000
 body_timeout_ms: 5000
+
+# Caps kernel send-queue memory at max_connections send buffers: a write, and a close waiting
+# for its peer, get this long in their slot before a reset. Also bounds shutdown draining.
 write_timeout_ms: 5000
 
 # Idle keep-alive time; does not apply to streaming responses.
 keep_alive_idle_ms: 15000
 
-# Streaming inactivity limit. Keep above the SSE heartbeat interval (15s by default).
+# Time without peer ACKs. Keep above the SSE heartbeat interval (default 15s).
+# TCP_USER_TIMEOUT is the longer of this and write_timeout_ms.
 stream_idle_timeout_ms: 60000
 
 # End-to-end wall-clock budget for one request.
@@ -103,7 +130,7 @@ request_deadline_ms: 3000
 # listen(2) backlog; minimum 1.
 listen_backlog: 128
 
-# One listening socket per reactor. Unix sockets always use a shared listener.
+# One TCP socket per reactor. Unix shares a socket; occupied endpoints still fail.
 reuse_port: true
 
 # Enables TCP_NODELAY.
@@ -112,8 +139,8 @@ tcp_nodelay: true
 # Warn when a routable listener has neither TLS nor an allowlist.
 warn_on_public_bind: true
 
-# Empty allows every peer. Invalid entries reject the entire configuration.
-# Accepts CIDRs and bare hosts; IPv4 rules also match IPv4-mapped IPv6 peers.
+# Empty allows all; accepts CIDRs and bare hosts. Use dotted quads for IPv4.
+# IPv6 rules covering all mapped addresses must be ::ffff:0:0/96.
 allow_cidrs: []
 # allow_cidrs:
 #   - 127.0.0.1/32

@@ -16,9 +16,14 @@ RUN cmake -S /src -B /build \
 FROM debian:trixie-slim@sha256:3a39a0592364683e6bab97937b72cad5a8fa6dcbbee90edb3bb48c7f8e94f258 AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libssl3t64 \
         curl \
     && rm -rf /var/lib/apt/lists/*
+
+# Ship the toolchain's OpenSSL: the server links it, and Debian has only the 3.5 line.
+COPY --from=builder /usr/local/openssl/lib/libssl.so.4 /usr/local/openssl/lib/libcrypto.so.4 \
+    /usr/local/openssl/lib/
+COPY --from=builder /usr/local/openssl/lib/ossl-modules/ /usr/local/openssl/lib/ossl-modules/
+RUN echo /usr/local/openssl/lib > /etc/ld.so.conf.d/00-openssl.conf && ldconfig
 
 RUN useradd --uid 1000 --user-group --no-create-home --shell /usr/sbin/nologin erikslund \
     && mkdir -p /tls /control \

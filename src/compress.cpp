@@ -136,16 +136,19 @@ bool gzip_compress(std::string_view body, std::string& out) {
     stream.next_out = reinterpret_cast<Bytef*>(out.data());
     stream.avail_out = static_cast<uInt>(bound);
 
+    // A failure releases the buffer: clearing would keep deflateBound's capacity behind it.
     if (deflate(&stream, Z_FINISH) != Z_STREAM_END) {
-        out.clear();
+        std::string{}.swap(out);
         return false;
     }
     out.resize(bound - static_cast<size_t>(stream.avail_out));
 
     if (out.size() >= body.size()) {
-        out.clear();
+        std::string{}.swap(out);
         return false;
     }
+    // Give back deflateBound's slack: a pending response pins the whole capacity, not the size.
+    out.shrink_to_fit();
     return true;
 }
 

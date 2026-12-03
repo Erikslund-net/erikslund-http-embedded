@@ -1,19 +1,24 @@
 #include "internal/socket.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -39,6 +44,12 @@ constexpr uint64_t kEventFdTicket = 1;
 constexpr size_t kWriteBatchCapacity = 8;
 
 constexpr size_t kErrorTextBytes = 256;
+
+constexpr int kLingerEnabled = 1;
+constexpr int kLingerSecondsToReset = 0;
+
+// The kernel reads TCP_USER_TIMEOUT as an int.
+constexpr std::chrono::milliseconds kMaxTcpUserTimeout{std::numeric_limits<int>::max()};
 
 [[nodiscard]] std::string errno_text(int error_number) {
     std::array<char, kErrorTextBytes> storage{};
@@ -227,7 +238,8 @@ AcceptResult accept_connection(int listen_fd) noexcept {
         return result;
     }
 
-    switch (errno) {
+    result.error_number = errno;
+    switch (result.error_number) {
     case EAGAIN:
 #if EWOULDBLOCK != EAGAIN
     case EWOULDBLOCK:
@@ -236,13 +248,28 @@ AcceptResult accept_connection(int listen_fd) noexcept {
         return result;
     case EINTR:
     case ECONNABORTED:
+    // Linux reports pending errors from the new socket through accept(); retry the next one.
+    case ENETDOWN:
     case EPROTO:
+    case ENOPROTOOPT:
+    case EHOSTDOWN:
+    case ENONET:
+    case EHOSTUNREACH:
+    case EOPNOTSUPP:
+    case ENETUNREACH:
+        result.status = AcceptStatus::TransientError;
+        return result;
+    case EPERM:
+    case EACCES:
+        result.status = AcceptStatus::Refused;
+        return result;
     case EMFILE:
     case ENFILE:
+        result.status = AcceptStatus::OutOfDescriptors;
+        return result;
     case ENOBUFS:
     case ENOMEM:
-    case EPERM:
-        result.status = AcceptStatus::TransientError;
+        result.status = AcceptStatus::OutOfMemory;
         return result;
     default:
         result.status = AcceptStatus::FatalError;
@@ -264,6 +291,21 @@ bool set_tcp_nodelay(int fd) noexcept {
     return ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable)) == 0;
 }
 
+bool set_tcp_user_timeout(int fd, std::chrono::milliseconds timeout) noexcept {
+    const auto milliseconds =
+        static_cast<int>(std::clamp(timeout, std::chrono::milliseconds::zero(), kMaxTcpUserTimeout)
+                             .count());
+    return ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &milliseconds, sizeof(milliseconds)) ==
+           0;
+}
+
+bool reset_on_close(int fd) noexcept {
+    linger immediate{};
+    immediate.l_onoff = kLingerEnabled;
+    immediate.l_linger = kLingerSecondsToReset;
+    return ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &immediate, sizeof(immediate)) == 0;
+}
+
 bool reuse_port_supported() noexcept {
 #ifdef SO_REUSEPORT
     static const bool supported = [] {
@@ -279,8 +321,10 @@ bool reuse_port_supported() noexcept {
 #endif
 }
 
-UniqueFd bind_tcp_listener(std::string_view bind_address, uint16_t port, int backlog,
-                           bool reuse_port) {
+namespace {
+
+[[nodiscard]] UniqueFd open_bound_tcp_socket(std::string_view bind_address, uint16_t port,
+                                             bool reuse_port) {
     sockaddr_storage storage{};
     socklen_t length = 0;
     const int family = fill_bind_address(bind_address, port, storage, length);
@@ -290,6 +334,7 @@ UniqueFd bind_tcp_listener(std::string_view bind_address, uint16_t port, int bac
         throw ServerError(std::format("socket() for {}:{} failed: {}", bind_address, port,
                                       errno_text(errno)));
 
+    // SO_REUSEADDR allows rebinding through TIME_WAIT, not an active listener.
     const int enable = 1;
     if (::setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable)) != 0)
         throw ServerError(std::format("SO_REUSEADDR on {}:{} failed: {}", bind_address, port,
@@ -313,11 +358,25 @@ UniqueFd bind_tcp_listener(std::string_view bind_address, uint16_t port, int bac
         throw ServerError(
             std::format("bind {}:{} failed: {}", bind_address, port, errno_text(errno)));
 
+    return listener;
+}
+
+} // namespace
+
+UniqueFd bind_tcp_listener(std::string_view bind_address, uint16_t port, int backlog,
+                           bool reuse_port) {
+    UniqueFd listener = open_bound_tcp_socket(bind_address, port, reuse_port);
+
     if (::listen(listener.get(), backlog) != 0)
         throw ServerError(
             std::format("listen on {}:{} failed: {}", bind_address, port, errno_text(errno)));
 
     return listener;
+}
+
+void refuse_occupied_tcp_endpoint(std::string_view bind_address, uint16_t port) {
+    if (port != 0)
+        static_cast<void>(open_bound_tcp_socket(bind_address, port, false));
 }
 
 BoundUnixListener bind_unix_listener(std::string_view path, int backlog) {
@@ -440,6 +499,24 @@ bool bind_address_is_local(std::string_view bind_address) noexcept {
     return address.has_value() && address->is_loopback();
 }
 
+std::optional<size_t> unacknowledged_send_bytes(int fd) noexcept {
+    int queued = 0;
+    if (::ioctl(fd, SIOCOUTQ, &queued) != 0 || queued < 0)
+        return std::nullopt;
+    return static_cast<size_t>(queued);
+}
+
+bool send_queue_empty(int fd) noexcept {
+    // SIOCOUTQ keeps its last count after a reset, but the kernel has already freed that queue.
+    tcp_info info{};
+    socklen_t length = sizeof(info);
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) == 0 &&
+        info.tcpi_state == TCP_CLOSE)
+        return true;
+    const std::optional<size_t> queued = unacknowledged_send_bytes(fd);
+    return queued.has_value() && *queued == 0;
+}
+
 ssize_t write_vectors(int fd, std::span<const iovec> vectors) noexcept {
     size_t total_written = 0;
 
@@ -488,6 +565,10 @@ UniqueFd make_event_fd() {
     if (!descriptor)
         throw ServerError(std::format("eventfd() failed: {}", errno_text(errno)));
     return descriptor;
+}
+
+UniqueFd make_spare_descriptor() noexcept {
+    return UniqueFd(::eventfd(0, EFD_CLOEXEC));
 }
 
 void signal_event_fd(int event_fd) noexcept {

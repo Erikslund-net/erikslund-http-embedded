@@ -1,8 +1,13 @@
 
 #include <doctest/doctest.h>
 
+#include <array>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <format>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -10,12 +15,85 @@
 
 #include "erikslund/http/build_config.hpp"
 #include "erikslund/http/metrics.hpp"
+#include "erikslund/http/request.hpp"
+#include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
 #include "erikslund/http/server.hpp"
+#include "erikslund/http/sse.hpp"
+#include "support/test_client.hpp"
 
 using namespace erikslund::http;
 
 namespace {
+
+using test::HttpResponse;
+using test::loopback_options;
+using test::simple_request;
+using test::TestClient;
+using test::TestServer;
+using test::wait_until;
+
+constexpr std::string_view kServedPrefix = "served";
+constexpr std::string_view kRegisteredHelpText = "unused because the server registers this metric";
+constexpr std::string_view kRequestsMetricName = "requests";
+constexpr std::string_view kStatusLabelName = "status";
+constexpr std::string_view kBytesSentMetricName = "bytes_sent";
+constexpr std::string_view kDurationSumMetricName = "request_duration_seconds_sum";
+constexpr std::string_view kDurationCountMetricName = "request_duration_seconds_count";
+constexpr std::string_view kActiveMetricName = "connections_active";
+constexpr std::string_view kHandshakesMetricName = "tls_handshakes";
+constexpr std::string_view kHandshakeFailuresMetricName = "tls_handshake_failures";
+
+constexpr std::string_view kOkRoute = "/ok";
+constexpr std::string_view kMovedRoute = "/moved";
+constexpr std::string_view kMissingRoute = "/missing";
+constexpr std::string_view kFailingRoute = "/fails";
+constexpr std::string_view kOkBody = "ok\n";
+
+constexpr std::string_view kStreamRoute = "/events";
+constexpr std::string_view kStreamedEventName = "tick";
+constexpr std::string_view kStreamedPayload = "counted";
+constexpr size_t kStreamedEvents = 16;
+
+constexpr int kOkStatus = 200;
+constexpr int kFoundStatus = 302;
+constexpr int kNotFoundStatus = 404;
+constexpr int kInternalServerErrorStatus = 500;
+
+constexpr uint64_t kOnce = 1;
+constexpr uint64_t kNever = 0;
+constexpr double kFewerThanOneConnection = 0.5;
+
+struct StatusClassProbe {
+    std::string_view route;
+    int status = 0;
+    std::string_view status_class;
+};
+
+constexpr auto kOneRequestPerStatusClass = std::to_array<StatusClassProbe>({
+    {kOkRoute, kOkStatus, "2xx"},
+    {kMovedRoute, kFoundStatus, "3xx"},
+    {kMissingRoute, kNotFoundStatus, "4xx"},
+    {kFailingRoute, kInternalServerErrorStatus, "5xx"},
+});
+
+[[nodiscard]] Router counted_router() {
+    Router router;
+    router.get(kOkRoute, [](const Request&) { return Response::text(std::string(kOkBody)); });
+    router.get(kMovedRoute, [](const Request&) { return Response::redirect(std::string(kOkRoute)); });
+    router.get(kFailingRoute, [](const Request&) -> Response {
+        throw std::runtime_error("a handler failing on purpose");
+    });
+    return router;
+}
+
+#if ERIKSLUND_HTTP_TLS
+void use_test_certificate(Listener& listener) {
+    listener.tls.enabled = true;
+    listener.tls.certificate_chain_file = ERIKSLUND_HTTP_TEST_CERTIFICATE_FILE;
+    listener.tls.private_key_file = ERIKSLUND_HTTP_TEST_PRIVATE_KEY_FILE;
+}
+#endif
 
 constexpr std::string_view kServicePrefix = "my_service";
 constexpr std::string_view kServiceVersion = "1.4.2";
@@ -159,3 +237,123 @@ TEST_CASE("a_second_library_publishing_its_version_is_a_second_series_not_a_seco
     CHECK(metadata_line_count(exposition, kTypeLinePrefix, kLibraryBuildInfoSeriesName) ==
           kOneMetadataPair);
 }
+
+TEST_CASE("each response is counted once under its status class with its bytes and service time") {
+    MetricsRegistry registry{std::string(kServedPrefix)};
+    TestServer fixture(counted_router());
+    fixture.server().install_metrics(registry);
+    fixture.start();
+
+    TestClient client;
+    REQUIRE(client.connect(fixture.port()));
+    size_t bytes_received = 0;
+    const auto exchange_began = std::chrono::steady_clock::now();
+    for (const StatusClassProbe& probe : kOneRequestPerStatusClass) {
+        CAPTURE(probe.route);
+        const std::optional<HttpResponse> response =
+            client.request(simple_request("GET", probe.route));
+        REQUIRE(response.has_value());
+        REQUIRE(response->complete);
+        REQUIRE(response->status_code == probe.status);
+        bytes_received += response->raw_head.size() + response->body.size();
+    }
+    const std::chrono::duration<double> exchange_time =
+        std::chrono::steady_clock::now() - exchange_began;
+
+    const Counter& timed =
+        registry.counter(kDurationCountMetricName, std::string(kRegisteredHelpText));
+    REQUIRE_MESSAGE(
+        wait_until([&timed] { return timed.value() == kOneRequestPerStatusClass.size(); }),
+        std::format("{} of {} responses were timed", timed.value(),
+                    kOneRequestPerStatusClass.size()));
+
+    for (const StatusClassProbe& probe : kOneRequestPerStatusClass) {
+        CAPTURE(probe.status_class);
+        const Counter& requests =
+            registry.counter(kRequestsMetricName, std::string(kRegisteredHelpText),
+                             {{std::string(kStatusLabelName), std::string(probe.status_class)}});
+        CHECK_MESSAGE(requests.value() == kOnce,
+                      std::format("one {} response was counted {} times", probe.status_class,
+                                  requests.value()));
+    }
+
+    const Counter& bytes_sent =
+        registry.counter(kBytesSentMetricName, std::string(kRegisteredHelpText));
+    CHECK_MESSAGE(bytes_sent.value() == bytes_received,
+                  std::format("the server counted {} bytes sent and the client received {}",
+                              bytes_sent.value(), bytes_received));
+
+    const Gauge& service_seconds =
+        registry.gauge(kDurationSumMetricName, std::string(kRegisteredHelpText));
+    CHECK_MESSAGE(service_seconds.value() > 0.0, "the service time of every response was dropped");
+    CHECK_MESSAGE(service_seconds.value() <= exchange_time.count(),
+                  std::format("{} s of service time were counted for an exchange that took {} s",
+                              service_seconds.value(), exchange_time.count()));
+
+    const std::string help(kRegisteredHelpText);
+    CHECK_MESSAGE(registry.counter(kHandshakesMetricName, help).value() == kNever,
+                  "a plaintext connection has no TLS handshake to count");
+    CHECK(registry.counter(kHandshakeFailuresMetricName, help).value() == kNever);
+}
+
+TEST_CASE("every byte of a stream is counted as sent exactly as its client receives it") {
+    MetricsRegistry registry{std::string(kServedPrefix)};
+    SseChannel channel(SseOptions{.heartbeat_interval = std::chrono::seconds::zero(),
+                                  .retry_hint = std::chrono::seconds::zero()});
+    Router router;
+    router.get(kStreamRoute, channel.handler());
+    TestServer fixture(std::move(router));
+    fixture.server().install_metrics(registry);
+    fixture.start();
+
+    TestClient client;
+    REQUIRE(client.connect(fixture.port()));
+    REQUIRE(client.send_raw(simple_request("GET", kStreamRoute)));
+    const std::optional<HttpResponse> head = client.read_head();
+    REQUIRE(head.has_value());
+    REQUIRE(head->status_code == kOkStatus);
+    REQUIRE(channel.subscriber_count() == 1);
+
+    for (size_t event = 0; event < kStreamedEvents; ++event)
+        channel.publish(kStreamedEventName, kStreamedPayload);
+    channel.close_all();
+    const std::string streamed = client.read_until_closed();
+    REQUIRE(client.saw_end_of_stream());
+
+    const Gauge& active = registry.gauge(kActiveMetricName, std::string(kRegisteredHelpText));
+    REQUIRE(wait_until([&active] { return active.value() < kFewerThanOneConnection; }));
+
+    const size_t bytes_received = head->raw_head.size() + streamed.size();
+    const Counter& bytes_sent =
+        registry.counter(kBytesSentMetricName, std::string(kRegisteredHelpText));
+    CHECK_MESSAGE(bytes_sent.value() == bytes_received,
+                  std::format("the server counted {} bytes sent and the client received {}, of "
+                              "which {} were the stream",
+                              bytes_sent.value(), bytes_received, streamed.size()));
+    CHECK(streamed.contains(kStreamedPayload));
+}
+
+#if ERIKSLUND_HTTP_TLS
+TEST_CASE("a completed TLS handshake is counted once and never as a failure") {
+    MetricsRegistry registry{std::string(kServedPrefix)};
+    ServerOptions options = loopback_options();
+    use_test_certificate(options.listeners.front());
+    TestServer fixture(counted_router(), std::move(options));
+    fixture.server().install_metrics(registry);
+    fixture.start();
+
+    TestClient client;
+    REQUIRE(client.connect_tls(fixture.port()));
+    const std::optional<HttpResponse> response = client.request(simple_request("GET", kOkRoute));
+    REQUIRE(response.has_value());
+    REQUIRE(response->status_code == kOkStatus);
+
+    client.close();
+    const Gauge& active = registry.gauge(kActiveMetricName, std::string(kRegisteredHelpText));
+    REQUIRE(wait_until([&active] { return active.value() < kFewerThanOneConnection; }));
+
+    const std::string help(kRegisteredHelpText);
+    CHECK(registry.counter(kHandshakesMetricName, help).value() == kOnce);
+    CHECK(registry.counter(kHandshakeFailuresMetricName, help).value() == kNever);
+}
+#endif

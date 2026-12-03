@@ -43,6 +43,9 @@ constexpr std::string_view kSecretAroundANul{"tok\0en", 6};
 constexpr std::string_view kSameSecretAroundANul{"tok\0en", 6};
 constexpr std::string_view kSecretDifferingAfterTheNul{"tok\0eN", 6};
 
+constexpr std::string_view kValidTextWiderThanSmallStringStorage =
+    "plain ascii long enough to live on the heap, caf\xC3\xA9 \xE2\x9C\x93 \xF0\x9D\x84\x9E";
+
 constexpr uint64_t kFnvOfLetterA = 0xaf63'dc4c'8601'ec8cULL;
 constexpr uint64_t kFnvOfFoobar = 0x8594'4171'f739'67e8ULL;
 
@@ -157,6 +160,18 @@ TEST_CASE("json_escape_replaces every malformed utf8 byte sequence") {
     CHECK(json_escape("\xF4\x90\x80\x80") ==
           std::string(replacement) + std::string(replacement) + std::string(replacement) +
               std::string(replacement));
+}
+
+TEST_CASE("replace_invalid_utf8_leaves_valid_text_in_its_original_storage") {
+    std::string text(kValidTextWiderThanSmallStringStorage);
+    const char* const storage = text.data();
+    const size_t capacity = text.capacity();
+
+    replace_invalid_utf8(text);
+
+    CHECK(text == kValidTextWiderThanSmallStringStorage);
+    CHECK_MESSAGE(text.data() == storage, "valid output must not pay for a copy");
+    CHECK(text.capacity() == capacity);
 }
 
 TEST_CASE("prometheus_label_escape_escapes_the_backslash_before_the_quote") {

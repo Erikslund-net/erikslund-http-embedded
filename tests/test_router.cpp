@@ -46,6 +46,7 @@ constexpr std::string_view kGetHeadPostAllow = "GET, HEAD, POST";
 constexpr std::string_view kPostAllow = "POST";
 constexpr std::string_view kPostDeleteAllow = "POST, DELETE";
 
+constexpr std::string_view kRevalidateCacheControl = "no-cache";
 constexpr std::string_view kImmutableCacheControl = "public, max-age=31536000, immutable";
 
 constexpr std::string_view kDefaultNotFoundBody = "Not Found\n";
@@ -90,6 +91,26 @@ constexpr Asset kCompressedStyleAsset =
     make_asset("/assets/app.css", kCssContentType, kCompressedStyleBytes, kCompressedStyleEtag,
                kGzipCoding);
 constexpr std::array<Asset, 1> kCompressedAssets{kCompressedStyleAsset};
+
+constexpr std::string_view kDocumentBytes = "<!doctype html><title>console</title>\n";
+constexpr EtagBuffer kDocumentEtag = weak_etag_buffer(kDocumentBytes);
+constexpr std::string_view kDocumentPath = "/assets/index.html";
+constexpr std::string_view kCompressedDocumentPath = "/assets/compressed.html";
+constexpr std::string_view kUppercaseTypeDocumentPath = "/assets/shouting";
+constexpr std::string_view kXhtmlDocumentPath = "/assets/strict";
+constexpr std::string_view kMistypedDocumentPath = "/assets/mistyped.html";
+constexpr std::array<Asset, 6> kFingerprintedAssets{
+    kStyleAsset,
+    make_asset(kDocumentPath, kDocumentBytes, kDocumentEtag),
+    make_asset(kCompressedDocumentPath, kHtmlContentType, kDocumentBytes, kDocumentEtag,
+               kGzipCoding),
+    make_asset(kUppercaseTypeDocumentPath, "TEXT/HTML", kDocumentBytes, kDocumentEtag),
+    make_asset(kXhtmlDocumentPath, "application/xhtml+xml", kDocumentBytes, kDocumentEtag),
+    make_asset(kMistypedDocumentPath, "application/octet-stream", kDocumentBytes, kDocumentEtag),
+};
+constexpr std::array<std::string_view, 5> kFingerprintedDocumentPaths{
+    kDocumentPath, kCompressedDocumentPath, kUppercaseTypeDocumentPath, kXhtmlDocumentPath,
+    kMistypedDocumentPath};
 
 [[nodiscard]] std::string wire_request(std::string_view method, std::string_view target) {
     return std::format("{} {} HTTP/1.1\r\nHost: {}\r\n\r\n", method, target, kTestHost);
@@ -552,7 +573,7 @@ TEST_CASE("mount_serves_a_bundled_asset_borrowed_straight_from_static_storage") 
                   "a mounted asset must be served from the bundle's own storage, never copied");
     CHECK(header_value(response, kContentTypeField) == kCssContentType);
     CHECK(header_value(response, kEtagField) == kStyleEtag.view());
-    CHECK(header_value(response, kCacheControlField) == kImmutableCacheControl);
+    CHECK(header_value(response, kCacheControlField) == kRevalidateCacheControl);
 }
 
 TEST_CASE("mount_falls_through_when_the_bundle_does_not_hold_the_path") {
@@ -605,7 +626,7 @@ TEST_CASE("a_mounted_asset_answers_304_when_if_none_match_names_its_etag") {
     CHECK(response.status() == Status::NotModified);
     CHECK(response.body().empty());
     CHECK(header_value(response, kEtagField) == kStyleEtag.view());
-    CHECK(header_value(response, kCacheControlField) == kImmutableCacheControl);
+    CHECK(header_value(response, kCacheControlField) == kRevalidateCacheControl);
 }
 
 TEST_CASE("a_mounted_asset_answers_the_full_body_when_if_none_match_names_something_else") {
@@ -661,9 +682,57 @@ TEST_CASE("a_mounted_precompressed_asset_keeps_accept_encoding_in_its_304") {
     CHECK(response.status() == Status::NotModified);
     CHECK(response.body().empty());
     CHECK(header_value(response, kEtagField) == kCompressedStyleEtag.view());
-    CHECK(header_value(response, kCacheControlField) == kImmutableCacheControl);
+    CHECK(header_value(response, kCacheControlField) == kRevalidateCacheControl);
     CHECK_MESSAGE(header_value(response, kVaryField) == kAcceptEncodingField,
                   "a cache must not reuse a compressed validator for an identity-only request");
+}
+
+TEST_CASE("a_default_mount_makes_an_html_document_revalidate_on_the_200_and_the_304") {
+    Router router;
+    router.mount("/assets", AssetBundle(kFingerprintedAssets));
+
+    const Response full = dispatch_wire(router, "GET", kDocumentPath);
+    CHECK(full.status() == Status::Ok);
+    CHECK(header_value(full, kEtagField) == kDocumentEtag.view());
+    CHECK(header_value(full, kCacheControlField) == kRevalidateCacheControl);
+
+    const Response not_modified = dispatch_wire_with_field(router, "GET", kDocumentPath,
+                                                           kIfNoneMatchField, kDocumentEtag.view());
+    CHECK(not_modified.status() == Status::NotModified);
+    CHECK(header_value(not_modified, kCacheControlField) == kRevalidateCacheControl);
+}
+
+TEST_CASE("a_fingerprinted_mount_marks_its_assets_immutable_on_the_200_and_the_304") {
+    Router router;
+    router.mount("/assets", AssetBundle(kFingerprintedAssets), AssetCaching::FingerprintedUrls);
+
+    const Response full = dispatch_wire(router, "GET", "/assets/app.css");
+    CHECK(full.status() == Status::Ok);
+    CHECK(header_value(full, kCacheControlField) == kImmutableCacheControl);
+
+    const Response not_modified = dispatch_wire_with_field(router, "GET", "/assets/app.css",
+                                                           kIfNoneMatchField, kStyleEtag.view());
+    CHECK(not_modified.status() == Status::NotModified);
+    CHECK(header_value(not_modified, kEtagField) == kStyleEtag.view());
+    CHECK(header_value(not_modified, kCacheControlField) == kImmutableCacheControl);
+}
+
+TEST_CASE("a_fingerprinted_mount_never_marks_an_html_document_immutable") {
+    Router router;
+    router.mount("/assets", AssetBundle(kFingerprintedAssets), AssetCaching::FingerprintedUrls);
+
+    for (const std::string_view path : kFingerprintedDocumentPaths) {
+        CAPTURE(path);
+
+        const Response full = dispatch_wire(router, "GET", path);
+        CHECK(full.status() == Status::Ok);
+        CHECK(header_value(full, kCacheControlField) == kRevalidateCacheControl);
+
+        const Response not_modified =
+            dispatch_wire_with_field(router, "GET", path, kIfNoneMatchField, kDocumentEtag.view());
+        CHECK(not_modified.status() == Status::NotModified);
+        CHECK(header_value(not_modified, kCacheControlField) == kRevalidateCacheControl);
+    }
 }
 
 TEST_CASE("a_mounted_bundle_answers_405_for_a_verb_that_would_change_it") {
@@ -733,6 +802,39 @@ TEST_CASE("a_middleware_throwing_something_other_than_a_std_exception_still_beco
 
     const Response response = dispatch_wire(router, "GET", "/thing");
     CHECK(response.status() == Status::InternalServerError);
+}
+
+TEST_CASE("the_dispatch_observer_is_told_which_route_threw_and_what_it_said") {
+    Router router;
+    router.get("/boom", [](const Request&) -> Response {
+        throw std::runtime_error(std::string(kHandlerFailureDetail));
+    });
+
+    std::vector<std::string> reports;
+    const std::string wire = wire_request("GET", "/boom");
+    Request request = parse_or_fail(wire);
+    const Response response = router.dispatch(
+        request, [&reports](std::string_view report) noexcept { reports.emplace_back(report); });
+
+    CHECK(response.status() == Status::InternalServerError);
+    CHECK(response.body() == kInternalErrorBody);
+    REQUIRE(reports.size() == 1);
+    CHECK(reports.front().contains("/boom"));
+    CHECK(reports.front().contains(kHandlerFailureDetail));
+}
+
+TEST_CASE("the_dispatch_observer_hears_nothing_when_no_callback_throws") {
+    Router router;
+    router.get("/thing", constant_handler(std::string(kReadBody)));
+
+    size_t report_count = 0;
+    const std::string wire = wire_request("GET", "/thing");
+    Request request = parse_or_fail(wire);
+    const Response response =
+        router.dispatch(request, [&report_count](std::string_view) noexcept { ++report_count; });
+
+    CHECK(response.status() == Status::Ok);
+    CHECK(report_count == 0);
 }
 
 TEST_CASE("a_moved_router_still_dispatches_every_route_it_owned") {

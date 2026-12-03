@@ -8,7 +8,7 @@
 
 #include <string_view>
 
-// 1 when OpenSSL 3 was found and linked. The TLS declarations exist either way -- only the
+// 1 when OpenSSL 3.5 or later was found and linked. The TLS declarations exist either way -- only the
 // implementation is compiled out -- so a Server configured with tls.enabled throws at start().
 #define ERIKSLUND_HTTP_TLS @ERIKSLUND_HTTP_TLS_01@
 

@@ -85,7 +85,16 @@ public:
 
     [[nodiscard]] Gauge& gauge(std::string_view name, std::string help, Labels labels = {});
 
-    // Runs producer under the registry lock while scraping; it must not re-enter the registry.
+    // Samples the producer at each scrape, one producer at a time, outside the registry lock.
+    //
+    // Re-registering replaces the producer. On return the old one has finished and never runs
+    // again, so the state it captures may be destroyed.
+    //
+    // A replacement waits for whichever producer is running: never replace while holding a lock a
+    // producer takes.
+    //
+    // A producer may register or replace metrics, itself included, but must never scrape this
+    // registry.
     void gauge_fn(std::string_view name, std::string help, std::function<double()> producer,
                   Labels labels = {});
 
@@ -106,6 +115,15 @@ public:
 private:
     void require_room_for_series() const;
 
+    // The producer of one computed series, shared by every Sample that series has had, so a
+    // scrape still holding a replaced Sample reaches the new producer and never the old one.
+    struct ProducerSlot {
+        // The newest registration's producer. Guarded by mutex_.
+        std::shared_ptr<const std::function<double()>> latest;
+        // The producer scrapes run. Guarded by producer_mutex_.
+        std::shared_ptr<const std::function<double()>> current;
+    };
+
     struct Sample {
         std::string name;
         std::string help;
@@ -114,19 +132,25 @@ private:
         // Exactly one source is set.
         Counter* counter = nullptr;
         Gauge* gauge = nullptr;
-        std::function<double()> producer;
+        std::shared_ptr<ProducerSlot> producer;
     };
+
+    // Takes producer_mutex_ to install latest, so a producer already running finishes first.
+    void install_latest_producer(ProducerSlot& slot);
 
     std::string prefix_;
     size_t max_series_;
 
     mutable std::mutex mutex_;
 
+    // Runs producers one at a time. Lock it BEFORE mutex_, because a producer may register.
+    mutable std::mutex producer_mutex_;
+
     // Indirection keeps handed-out references stable; the pinned toolchain has no std::hive.
     std::vector<std::unique_ptr<Counter>> counter_storage_;
     std::vector<std::unique_ptr<Gauge>> gauge_storage_;
 
-    std::vector<Sample> samples_;
+    std::vector<std::shared_ptr<const Sample>> samples_;
 };
 
 } // namespace erikslund::http

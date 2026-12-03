@@ -12,6 +12,9 @@ DEFAULT_STRIP_FLAGS="$DEFAULT_STRIP_FLAGS -fhardened -Wno-maybe-uninitialized"
 : "${TLS:=ON}"
 : "${ZLIB:=ON}"
 
+# Allowlist paths are relative to /src.
+ANALYZER_LOSS_ALLOWLIST=()
+
 echo "==> configure (TLS=$TLS ZLIB=$ZLIB)"
 cmake -S /src -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Debug \
@@ -111,6 +114,35 @@ if [ -n "$notes" ]; then
     echo "$notes" | sed 's/^/      /'
 fi
 
+# A clang front-end error silently skips the analyzer for that translation unit.
+analyzer_lost=()
+unexpected_analyzer_loss=()
+for status_file in "$OUT"/*.status; do
+    IFS=$'\t' read -r _ source < "$status_file"
+    fixes_file="${status_file%.status}.yaml"
+    if [ -f "$fixes_file" ] &&
+            grep -qE '^  - DiagnosticName:[[:space:]]+clang-diagnostic-error' "$fixes_file"; then
+        relative_source=${source#/src/}
+        analyzer_lost+=("$relative_source")
+        allowed=0
+        for allowlisted_source in "${ANALYZER_LOSS_ALLOWLIST[@]}"; do
+            if [ "$allowlisted_source" = "$relative_source" ]; then
+                allowed=1
+            fi
+        done
+        if [ "$allowed" -eq 0 ]; then
+            unexpected_analyzer_loss+=("$relative_source")
+        fi
+    fi
+done
+
+covered_count=$((${#files[@]} - ${#analyzer_lost[@]}))
+echo "==> clang-analyzer ran on $covered_count of ${#files[@]} translation units"
+if [ "${#analyzer_lost[@]}" -ne 0 ]; then
+    echo "==> note: a clang front-end error stopped clang-analyzer on:"
+    printf '      %s\n' "${analyzer_lost[@]}"
+fi
+
 unexpected_statuses=()
 # GCC is authoritative; tolerate exits caused only by clang frontend diagnostics.
 for status_file in "$OUT"/*.status; do
@@ -146,6 +178,14 @@ findings=$(
 if [ -n "$findings" ]; then
     echo "==> FAIL: clang-tidy reported $(printf '%s\n' "$findings" | wc -l) finding(s):"
     printf '%s\n' "$findings" | sed 's/^/      /'
+    exit 1
+fi
+
+if [ "${#unexpected_analyzer_loss[@]}" -ne 0 ]; then
+    echo "==> FAIL: clang-analyzer lost ${#unexpected_analyzer_loss[@]} translation unit(s)" \
+        "outside ANALYZER_LOSS_ALLOWLIST:"
+    printf '      %s\n' "${unexpected_analyzer_loss[@]}"
+    echo "      make clang parse them again; the front-end diagnostics above name the lines"
     exit 1
 fi
 echo "==> OK: clang-tidy clean"

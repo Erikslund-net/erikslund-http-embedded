@@ -35,6 +35,10 @@ ServerMetrics::ServerMetrics(MetricsRegistry& registry) {
         &registry.counter("connections_rejected", rejected_help, {{"reason", "parse"}});
     rejected_tls_ =
         &registry.counter("connections_rejected", rejected_help, {{"reason", "tls"}});
+    rejected_evicted_ =
+        &registry.counter("connections_rejected", rejected_help, {{"reason", "evicted"}});
+    rejected_memory_ =
+        &registry.counter("connections_rejected", rejected_help, {{"reason", "memory"}});
 
     bytes_sent_ = &registry.counter("bytes_sent", "Response bytes written to sockets");
     request_duration_seconds_sum_ =
@@ -81,6 +85,12 @@ void ServerMetrics::connection_rejected(ConnectionRejection reason) noexcept {
         break;
     case ConnectionRejection::Tls:
         rejected_tls_->increment();
+        break;
+    case ConnectionRejection::Evicted:
+        rejected_evicted_->increment();
+        break;
+    case ConnectionRejection::Memory:
+        rejected_memory_->increment();
         break;
     }
 }

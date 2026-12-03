@@ -10,6 +10,7 @@
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
 #include "erikslund/http/status.hpp"
+#include "erikslund/http/text.hpp"
 
 #include <glaze/glaze.hpp>
 #ifdef ERIKSLUND_HTTP_JSON_SCHEMA
@@ -34,30 +35,44 @@ enum class JsonError : uint8_t {
 
 inline constexpr size_t kDefaultMaxJsonBodyBytes = 262'144;
 
+struct JsonWriteOptions : glz::opts {
+    bool escape_control_characters = true;
+};
+
+inline constexpr JsonWriteOptions kJsonWriteOptions{};
+inline constexpr JsonWriteOptions kPrettyJsonWriteOptions{glz::opts{.prettify = true}};
+
 template <class T>
 [[nodiscard]] Response json_response(const T& value, Status status = Status::Ok) {
     std::string buffer;
-    const auto error = glz::write_json(value, buffer);
+    const auto error = glz::write<kJsonWriteOptions>(value, buffer);
     if (error)
         return Response::json(R"({"error":"serialization failed"})",
                               Status::InternalServerError);
+    replace_invalid_utf8(buffer);
     return Response::json(std::move(buffer), status);
 }
 
 template <class T>
 [[nodiscard]] Response json_response_pretty(const T& value, Status status = Status::Ok) {
     std::string buffer;
-    const auto error = glz::write<glz::opts{.prettify = true}>(value, buffer);
+    const auto error = glz::write<kPrettyJsonWriteOptions>(value, buffer);
     if (error)
         return Response::json(R"({"error":"serialization failed"})",
                               Status::InternalServerError);
+    replace_invalid_utf8(buffer);
     return Response::json(std::move(buffer), status);
 }
+
+inline constexpr auto kJsonBodyReadOptions = glz::opts_validate{glz::opts{.null_terminated = false}};
 
 // Glaze does not distinguish malformed JSON from a typed-shape mismatch. Validate again only on
 // failure to classify it.
 [[nodiscard]] inline JsonError json_read_failure_kind(std::string_view body) noexcept {
-    return glz::validate_json(body) ? JsonError::Malformed : JsonError::TypeMismatch;
+    glz::skip skip_value{};
+    glz::context context{};
+    return glz::read<kJsonBodyReadOptions>(skip_value, body, context) ? JsonError::Malformed
+                                                                      : JsonError::TypeMismatch;
 }
 
 template <class T>
@@ -67,7 +82,7 @@ template <class T>
     if (!body)
         return std::unexpected(body.error());
     T value{};
-    const auto error = glz::read_json(value, *body);
+    const auto error = glz::read<kJsonBodyReadOptions>(value, *body);
     if (error)
         return std::unexpected(json_read_failure_kind(*body));
     return value;

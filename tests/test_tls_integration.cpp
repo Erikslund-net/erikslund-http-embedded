@@ -11,12 +11,15 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -119,6 +122,23 @@ constexpr size_t kSecureListenerIndex = 1;
 constexpr size_t kPinningListenerIndex = 0;
 constexpr size_t kUnpinnedListenerIndex = 1;
 
+constexpr std::string_view kLargePath = "/large";
+constexpr std::string_view kOctetStreamContentType = "application/octet-stream";
+
+constexpr size_t kLargerThanSocketBuffersBytes = 16'777'216;
+constexpr char kLargeBodyByte = 'x';
+
+constexpr std::chrono::milliseconds kRelaxedWriteTimeout{30'000};
+constexpr std::chrono::milliseconds kBodyReadBudget{30'000};
+
+constexpr std::string_view kReloadPath = "/reload";
+constexpr std::string_view kReloadedBody = "reloaded\n";
+constexpr std::string_view kReloadedCertificateLogLine = "reloaded the certificate";
+
+constexpr std::chrono::milliseconds kWaitObservationWindow{400};
+constexpr std::chrono::milliseconds kWaitSettleTime{100};
+constexpr std::chrono::milliseconds kReloadFromHandlerBound{5'000};
+constexpr unsigned kReloadRaceRounds = 24;
 
 struct EvpPkeyDeleter {
     void operator()(EVP_PKEY* key) const noexcept { EVP_PKEY_free(key); }
@@ -129,6 +149,11 @@ struct X509Deleter {
     void operator()(X509* certificate) const noexcept { X509_free(certificate); }
 };
 using X509Ptr = std::unique_ptr<X509, X509Deleter>;
+
+struct X509NameDeleter {
+    void operator()(X509_NAME* name) const noexcept { X509_NAME_free(name); }
+};
+using X509NamePtr = std::unique_ptr<X509_NAME, X509NameDeleter>;
 
 struct BioDeleter {
     void operator()(BIO* bio) const noexcept { BIO_free(bio); }
@@ -201,13 +226,16 @@ struct CertificateMaterial {
     if (X509_set_pubkey(certificate.get(), key.get()) != 1)
         return material;
 
-    X509_NAME* const subject = X509_get_subject_name(certificate.get());
+    // Build the name apart: OpenSSL 4 hands out the certificate's own subject read-only.
+    const X509NamePtr subject(X509_NAME_new());
     const std::string name_text(common_name);
-    if (X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+    if (!subject ||
+        X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_ASC,
                                    reinterpret_cast<const unsigned char*>(name_text.c_str()), -1,
                                    -1, 0) != 1)
         return material;
-    if (X509_set_issuer_name(certificate.get(), subject) != 1)
+    if (X509_set_subject_name(certificate.get(), subject.get()) != 1 ||
+        X509_set_issuer_name(certificate.get(), subject.get()) != 1)
         return material;
 
     if (!add_extension(certificate.get(), NID_basic_constraints, "critical,CA:TRUE"))
@@ -284,15 +312,20 @@ enum class CertificateRole : uint8_t { Leaf, Authority };
     if (X509_set_pubkey(certificate.get(), key.get()) != 1)
         return material;
 
-    X509_NAME* const name = X509_get_subject_name(certificate.get());
+    // Build the name apart: OpenSSL 4 hands out the certificate's own subject read-only.
+    const X509NamePtr name(X509_NAME_new());
+    if (!name)
+        return material;
     for (const RelativeName& entry : subject) {
         const std::string type(entry.type);
         const int set = entry.joins_previous ? -1 : 0;
-        if (X509_NAME_add_entry_by_txt(name, type.c_str(), MBSTRING_ASC,
+        if (X509_NAME_add_entry_by_txt(name.get(), type.c_str(), MBSTRING_ASC,
                                        reinterpret_cast<const unsigned char*>(entry.value.data()),
                                        static_cast<int>(entry.value.size()), -1, set) != 1)
             return material;
     }
+    if (X509_set_subject_name(certificate.get(), name.get()) != 1)
+        return material;
     if (X509_set_issuer_name(certificate.get(),
                              X509_get_subject_name(issuer_certificate.get())) != 1)
         return material;
@@ -915,6 +948,149 @@ TEST_CASE("serves_a_client_chain_within_the_verification_depth_and_refuses_one_p
                               "depth, and every level past it is another signature an "
                               "unauthenticated peer can make the server verify",
                               within + 1));
+}
+
+TEST_CASE("stop lets a tls response larger than the socket buffers reach its peer in full") {
+    const std::string body(kLargerThanSocketBuffersBytes, kLargeBodyByte);
+
+    Router router;
+    router.get(kLargePath, [&body](const Request&) {
+        return Response::borrowed(body, kOctetStreamContentType);
+    });
+    ServerOptions options = options_with(secure_listener());
+    options.write_timeout = kRelaxedWriteTimeout;
+    const auto fixture = started_test_server(std::move(router), std::move(options));
+
+    TestClient client;
+    REQUIRE(client.connect_tls(fixture->port(), offering(kHttp11Protocol)));
+    REQUIRE(client.send_raw(simple_request("GET", kLargePath)));
+    REQUIRE(client.read_head().has_value());
+
+    fixture->server().stop();
+    const std::string received = client.read_until_closed(kBodyReadBudget);
+    fixture->server().wait();
+
+    CHECK_MESSAGE(received.size() == body.size(),
+                  std::format("stop() cut the TLS response short: {} of {} body bytes arrived",
+                              received.size(), body.size()));
+}
+
+TEST_CASE("wait cannot release a listener while reload_tls is still working on it") {
+    std::atomic<bool> reload_reached_log{false};
+    std::atomic<bool> wait_returned{false};
+    std::atomic<bool> wait_returned_during_reload{false};
+
+    ServerOptions options = options_with(secure_listener());
+    options.log = [&](LogLevel, std::string_view message) {
+        if (!message.contains(kReloadedCertificateLogLine))
+            return;
+        reload_reached_log.store(true);
+        wait_returned_during_reload.store(test::wait_until(
+            [&wait_returned] { return wait_returned.load(); }, kWaitObservationWindow));
+    };
+
+    Server server(make_test_router(), std::move(options));
+    server.start();
+
+    std::atomic<bool> reload_threw{false};
+    std::jthread rotator([&server, &reload_threw] {
+        try {
+            server.reload_tls();
+        } catch (...) {
+            reload_threw.store(true);
+        }
+    });
+    REQUIRE(test::wait_until([&reload_reached_log, &reload_threw] {
+        return reload_reached_log.load() || reload_threw.load();
+    }));
+    REQUIRE_FALSE_MESSAGE(reload_threw.load(),
+                          "reload_tls() failed before it reached the listeners, so nothing here "
+                          "is tested");
+
+    server.stop();
+    server.wait();
+    wait_returned.store(true);
+    rotator.join();
+
+    CHECK_FALSE_MESSAGE(reload_threw.load(),
+                        "reload_tls() failed while wait() was releasing the listeners");
+    CHECK_MESSAGE(!wait_returned_during_reload.load(),
+                  "wait() destroyed the listeners while reload_tls() was still using them");
+}
+
+TEST_CASE("reload_tls from a route handler finishes while wait is joining the workers") {
+    std::latch handler_entered(1);
+    std::latch may_reload(1);
+    std::atomic<Server*> target{nullptr};
+    std::atomic<bool> reloaded{false};
+    std::atomic<bool> wait_returned{false};
+
+    Router router;
+    router.get(kReloadPath, [&](const Request&) {
+        handler_entered.count_down();
+        may_reload.wait();
+        target.load()->reload_tls();
+        reloaded.store(true);
+        return Response::text(std::string(kReloadedBody));
+    });
+
+    const auto fixture = started_test_server(std::move(router), options_with(secure_listener()));
+    target.store(&fixture->server());
+
+    TestClient client;
+    REQUIRE(client.connect_tls(fixture->port(), offering(kHttp11Protocol)));
+    REQUIRE(client.send_raw(simple_request("GET", kReloadPath)));
+    handler_entered.wait();
+
+    fixture->server().stop();
+    std::atomic<bool> wait_threw{false};
+    std::jthread waiter([&fixture, &wait_returned, &wait_threw] {
+        try {
+            fixture->server().wait();
+        } catch (...) {
+            wait_threw.store(true);
+        }
+        wait_returned.store(true);
+    });
+    std::this_thread::sleep_for(kWaitSettleTime);
+    may_reload.count_down();
+
+    CHECK_MESSAGE(test::wait_until([&wait_returned] { return wait_returned.load(); },
+                                   kReloadFromHandlerBound),
+                  "wait() must not hold a lock that a handler's reload_tls() needs");
+    CHECK_FALSE_MESSAGE(wait_threw.load(), "wait() rethrew a failure from a reactor");
+    CHECK(reloaded.load());
+}
+
+TEST_CASE("reload_tls stays safe while wait tears the listeners down") {
+    for (unsigned round = 0; round < kReloadRaceRounds; ++round) {
+        test::TestServer fixture(make_test_router(), options_with(secure_listener()));
+        fixture.start();
+        Server& server = fixture.server();
+
+        std::latch ready(1);
+        std::atomic<bool> reload_threw{false};
+        std::jthread rotator([&](const std::stop_token& done) {
+            ready.count_down();
+            while (!done.stop_requested()) {
+                try {
+                    server.reload_tls();
+                    static_cast<void>(server.port());
+                } catch (...) {
+                    reload_threw.store(true);
+                }
+            }
+        });
+
+        ready.wait();
+        server.stop();
+        server.wait();
+        rotator.request_stop();
+        rotator.join();
+
+        CHECK_MESSAGE(!reload_threw.load(),
+                      std::format("round {}: reload_tls() read a listener wait() freed", round));
+    }
 }
 
 } // namespace erikslund::http

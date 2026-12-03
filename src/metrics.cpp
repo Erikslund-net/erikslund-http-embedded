@@ -107,6 +107,7 @@ void validate_and_sort_labels(std::string_view name, Labels& labels) {
         else
             out += character;
     }
+    replace_invalid_utf8(out);
     return out;
 }
 
@@ -137,12 +138,12 @@ template <class SampleRange>
 void require_one_kind_per_name(const SampleRange& samples, std::string_view full_name,
                                MetricKind kind) {
     for (const auto& sample : samples) {
-        if (sample.name != full_name || sample.kind == kind)
+        if (sample->name != full_name || sample->kind == kind)
             continue;
         throw ServerError(std::format(
             "metric '{}' is already registered as a {}; a metric name carries exactly one # TYPE "
             "line, so it cannot also be a {}",
-            full_name, kind_type_name(sample.kind), kind_type_name(kind)));
+            full_name, kind_type_name(sample->kind), kind_type_name(kind)));
     }
 }
 
@@ -153,6 +154,22 @@ void require_one_kind_per_name(const SampleRange& samples, std::string_view full
         return std::string(value > 0.0 ? kPositiveInfinityText : kNegativeInfinityText);
     return std::format("{}", value);
 }
+
+// The registry whose producer this thread is running: its gauge_fn() must skip producer_mutex_,
+// because this thread already holds it.
+thread_local const MetricsRegistry* running_producer_registry = nullptr;
+
+class RunningProducerScope {
+public:
+    explicit RunningProducerScope(const MetricsRegistry* registry) noexcept
+        : previous_(std::exchange(running_producer_registry, registry)) {}
+    ~RunningProducerScope() { running_producer_registry = previous_; }
+    RunningProducerScope(const RunningProducerScope&) = delete("restores exactly one marker");
+    RunningProducerScope& operator=(const RunningProducerScope&) = delete("restores one marker");
+
+private:
+    const MetricsRegistry* previous_;
+};
 
 } // namespace
 
@@ -184,26 +201,26 @@ Counter& MetricsRegistry::counter(std::string_view name, std::string help, Label
 
     const std::lock_guard<std::mutex> registration_guard(mutex_);
     require_one_kind_per_name(samples_, full_name, MetricKind::Counter);
-    for (const Sample& sample : samples_) {
-        if (sample.name != full_name || sample.labels != labels)
+    for (const std::shared_ptr<const Sample>& sample : samples_) {
+        if (sample->name != full_name || sample->labels != labels)
             continue;
-        if (sample.counter == nullptr)
+        if (sample->counter == nullptr)
             throw ServerError(
                 std::format("metric '{}' is already registered as a gauge; a name plus a label "
                             "set names exactly one series",
                             full_name));
-        return *sample.counter;
+        return *sample->counter;
     }
 
     require_room_for_series();
     counter_storage_.push_back(std::make_unique<Counter>());
     Counter& created = *counter_storage_.back();
-    samples_.push_back(Sample{.name = std::move(full_name),
-                              .help = std::move(help),
-                              .labels = std::move(labels),
-                              .kind = MetricKind::Counter,
-                              .counter = &created,
-                              .producer = {}});
+    samples_.push_back(std::make_shared<const Sample>(Sample{.name = std::move(full_name),
+                                                             .help = std::move(help),
+                                                             .labels = std::move(labels),
+                                                             .kind = MetricKind::Counter,
+                                                             .counter = &created,
+                                                             .producer = {}}));
     return created;
 }
 
@@ -213,25 +230,25 @@ Gauge& MetricsRegistry::gauge(std::string_view name, std::string help, Labels la
 
     const std::lock_guard<std::mutex> registration_guard(mutex_);
     require_one_kind_per_name(samples_, full_name, MetricKind::Gauge);
-    for (const Sample& sample : samples_) {
-        if (sample.name != full_name || sample.labels != labels)
+    for (const std::shared_ptr<const Sample>& sample : samples_) {
+        if (sample->name != full_name || sample->labels != labels)
             continue;
-        if (sample.gauge == nullptr)
+        if (sample->gauge == nullptr)
             throw ServerError(
                 std::format("metric '{}' is already registered as a counter or as a computed gauge",
                             full_name));
-        return *sample.gauge;
+        return *sample->gauge;
     }
 
     require_room_for_series();
     gauge_storage_.push_back(std::make_unique<Gauge>());
     Gauge& created = *gauge_storage_.back();
-    samples_.push_back(Sample{.name = std::move(full_name),
-                              .help = std::move(help),
-                              .labels = std::move(labels),
-                              .kind = MetricKind::Gauge,
-                              .gauge = &created,
-                              .producer = {}});
+    samples_.push_back(std::make_shared<const Sample>(Sample{.name = std::move(full_name),
+                                                             .help = std::move(help),
+                                                             .labels = std::move(labels),
+                                                             .kind = MetricKind::Gauge,
+                                                             .gauge = &created,
+                                                             .producer = {}}));
     return created;
 }
 
@@ -239,28 +256,57 @@ void MetricsRegistry::gauge_fn(std::string_view name, std::string help,
                                std::function<double()> producer, Labels labels) {
     std::string full_name = qualified_name(prefix_, name);
     validate_and_sort_labels(full_name, labels);
+    auto shared_producer = std::make_shared<const std::function<double()>>(std::move(producer));
 
-    const std::lock_guard<std::mutex> registration_guard(mutex_);
-    require_one_kind_per_name(samples_, full_name, MetricKind::Gauge);
-    for (Sample& sample : samples_) {
-        if (sample.name != full_name || sample.labels != labels)
-            continue;
-        if (!sample.producer)
+    std::shared_ptr<ProducerSlot> replaced_slot;
+    {
+        const std::lock_guard<std::mutex> registration_guard(mutex_);
+        require_one_kind_per_name(samples_, full_name, MetricKind::Gauge);
+        const auto existing = std::ranges::find_if(
+            samples_, [&full_name, &labels](const std::shared_ptr<const Sample>& sample) {
+                return sample->name == full_name && sample->labels == labels;
+            });
+
+        if (existing == samples_.end()) {
+            require_room_for_series();
+            auto slot = std::make_shared<ProducerSlot>(
+                ProducerSlot{.latest = shared_producer, .current = shared_producer});
+            samples_.push_back(std::make_shared<const Sample>(Sample{.name = std::move(full_name),
+                                                                     .help = std::move(help),
+                                                                     .labels = std::move(labels),
+                                                                     .kind = MetricKind::Gauge,
+                                                                     .producer = std::move(slot)}));
+            return;
+        }
+
+        if (!(*existing)->producer)
             throw ServerError(
                 std::format("metric '{}' is already registered as a stored counter or gauge; a "
                             "computed gauge cannot share a series with it",
                             full_name));
-        sample.help = std::move(help);
-        sample.producer = std::move(producer);
-        return;
+        replaced_slot = (*existing)->producer;
+        auto replacement = std::make_shared<const Sample>(Sample{.name = std::move(full_name),
+                                                                 .help = std::move(help),
+                                                                 .labels = std::move(labels),
+                                                                 .kind = MetricKind::Gauge,
+                                                                 .producer = replaced_slot});
+        replaced_slot->latest = std::move(shared_producer);
+        *existing = std::move(replacement);
     }
 
-    require_room_for_series();
-    samples_.push_back(Sample{.name = std::move(full_name),
-                              .help = std::move(help),
-                              .labels = std::move(labels),
-                              .kind = MetricKind::Gauge,
-                              .producer = std::move(producer)});
+    // Call it outside mutex_: a producer that registers takes mutex_ while it holds
+    // producer_mutex_, so the reverse order here could deadlock.
+    install_latest_producer(*replaced_slot);
+}
+
+void MetricsRegistry::install_latest_producer(ProducerSlot& slot) {
+    // Declared first: the old producer and its captures are destroyed after this call unlocks.
+    std::shared_ptr<const std::function<double()>> retired;
+    std::unique_lock<std::mutex> producer_guard(producer_mutex_, std::defer_lock);
+    if (running_producer_registry != this)
+        producer_guard.lock();
+    const std::lock_guard<std::mutex> registration_guard(mutex_);
+    retired = std::exchange(slot.current, slot.latest);
 }
 
 void MetricsRegistry::build_info(std::string version) {
@@ -312,25 +358,37 @@ std::string MetricsRegistry::prometheus() const {
 }
 
 MetricsSnapshot MetricsRegistry::snapshot() const {
-    const std::lock_guard<std::mutex> registration_guard(mutex_);
+    std::vector<std::shared_ptr<const Sample>> samples;
+    {
+        const std::lock_guard<std::mutex> registration_guard(mutex_);
+        samples = samples_;
+    }
 
     std::vector<std::string> label_text;
-    label_text.reserve(samples_.size());
-    for (const Sample& sample : samples_)
-        label_text.push_back(render_labels(sample.labels));
+    label_text.reserve(samples.size());
+    for (const std::shared_ptr<const Sample>& sample : samples)
+        label_text.push_back(render_labels(sample->labels));
 
-    std::vector<size_t> order(samples_.size());
+    std::vector<size_t> order(samples.size());
     std::iota(order.begin(), order.end(), size_t{0});
-    std::ranges::sort(order, [this, &label_text](size_t left, size_t right) {
-        if (samples_[left].name != samples_[right].name)
-            return samples_[left].name < samples_[right].name;
+    std::ranges::sort(order, [&samples, &label_text](size_t left, size_t right) {
+        if (samples[left]->name != samples[right]->name)
+            return samples[left]->name < samples[right]->name;
         return label_text[left] < label_text[right];
     });
 
+    const auto run_producer = [this](const ProducerSlot& slot) {
+        const std::lock_guard<std::mutex> producer_guard(producer_mutex_);
+        const RunningProducerScope running(this);
+        // The copy keeps a producer alive while it runs, even if it replaces itself.
+        const std::shared_ptr<const std::function<double()>> producer = slot.current;
+        return (*producer)();
+    };
+
     MetricsSnapshot snapshot;
-    snapshot.reserve(samples_.size());
+    snapshot.reserve(samples.size());
     for (const size_t index : order) {
-        const Sample& sample = samples_[index];
+        const Sample& sample = *samples[index];
         if (snapshot.empty() || snapshot.back().name != sample.name)
             snapshot.push_back(MetricSnapshot{.name = sample.name,
                                               .help = sample.help,
@@ -345,7 +403,7 @@ MetricsSnapshot MetricsRegistry::snapshot() const {
         else if (sample.gauge != nullptr)
             value = format_gauge_value(sample.gauge->value());
         else if (sample.producer)
-            value = format_gauge_value(sample.producer());
+            value = format_gauge_value(run_producer(*sample.producer));
         else
             value = format_gauge_value(0.0);
         snapshot.back().series.push_back(

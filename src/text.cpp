@@ -6,11 +6,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #include "erikslund/http/contracts.hpp"
 
@@ -45,6 +47,8 @@ constexpr unsigned char kF4SecondMax = 0x8F;
 
 constexpr std::string_view kReplacementCharacter = "\xEF\xBF\xBD";
 
+constexpr uint64_t kHighBitOfEveryByte = 0x8080'8080'8080'8080ULL;
+
 constexpr size_t kPercentEscapeLength = 3;
 
 constexpr char kDigitGroupSeparator = ',';
@@ -64,8 +68,6 @@ constexpr auto kCountSuffixes = std::to_array<std::string_view>({"K", "M", "G", 
 constexpr double kKibibyteDivisor = static_cast<double>(kBytesPerKibibyte);
 constexpr auto kBinaryUnitSuffixes =
     std::to_array<std::string_view>({"KiB", "MiB", "GiB", "TiB", "PiB", "EiB"});
-
-constexpr int kAbbreviatedFractionDigits = 1;
 
 [[nodiscard]] constexpr int hex_digit_value(char character) noexcept {
     if (character >= '0' && character <= '9')
@@ -129,7 +131,37 @@ void append_utf8_or_replacement(std::string& out, std::string_view input, size_t
     index += sequence_length;
 }
 
+[[nodiscard]] size_t end_of_ascii_words(std::string_view input, size_t index) noexcept {
+    uint64_t word = 0;
+    while (input.size() - index >= sizeof(word)) {
+        std::memcpy(&word, input.data() + index, sizeof(word));
+        if ((word & kHighBitOfEveryByte) != 0)
+            break;
+        index += sizeof(word);
+    }
+    return index;
+}
+
 } // namespace
+
+void replace_invalid_utf8(std::string& text) {
+    size_t first_invalid = end_of_ascii_words(text, 0);
+    while (first_invalid < text.size()) {
+        const size_t sequence_length = valid_utf8_sequence_length(text, first_invalid);
+        if (sequence_length == 0)
+            break;
+        first_invalid = end_of_ascii_words(text, first_invalid + sequence_length);
+    }
+    if (first_invalid == text.size())
+        return;
+
+    std::string repaired;
+    repaired.reserve(text.size() + text.size() / kEscapeHeadroomDivisor);
+    repaired.append(text, 0, first_invalid);
+    for (size_t index = first_invalid; index < text.size();)
+        append_utf8_or_replacement(repaired, text, index);
+    text = std::move(repaired);
+}
 
 void html_escape_into(std::string& out, std::string_view input) {
     out.reserve(out.size() + input.size() + input.size() / kEscapeHeadroomDivisor);
@@ -258,8 +290,7 @@ std::string format_count(uint64_t value) {
         ++suffix_index;
     }
 
-    return std::format("{:.{}f}{} ({})", scaled, kAbbreviatedFractionDigits,
-                       kCountSuffixes[suffix_index], group_digits(value));
+    return std::format("{:.1f}{} ({})", scaled, kCountSuffixes[suffix_index], group_digits(value));
 }
 
 std::string format_bytes(uint64_t bytes) {
@@ -272,8 +303,7 @@ std::string format_bytes(uint64_t bytes) {
         scaled /= kKibibyteDivisor;
         ++suffix_index;
     }
-    return std::format("{:.{}f} {}", scaled, kAbbreviatedFractionDigits,
-                       kBinaryUnitSuffixes[suffix_index]);
+    return std::format("{:.1f} {}", scaled, kBinaryUnitSuffixes[suffix_index]);
 }
 
 std::string group_digits(uint64_t value) {

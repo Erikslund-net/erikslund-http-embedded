@@ -1,12 +1,13 @@
 # CMake 3.25 is the first release that accepts CXX_STANDARD 26.
 cmake_minimum_required(VERSION 3.31)
-project(erikslund_http VERSION 0.1.2 LANGUAGES CXX)
+project(erikslund_http VERSION 0.1.3 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(CMakePackageConfigHelpers)
 include(CheckPIESupported)
 include(GNUInstallDirs)
 include(FetchContent)
+include(EmbedAssets)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(ERIKSLUND_HTTP_TOP_LEVEL ON)
@@ -25,8 +26,12 @@ if(ERIKSLUND_HTTP_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION
     set(CMAKE_BUILD_TYPE Debug CACHE STRING "" FORCE)
 endif()
 
+# Oldest OpenSSL still supported upstream (the 3.5 LTS); the toolchain image builds the newest.
+set(ERIKSLUND_HTTP_MIN_OPENSSL_VERSION 3.5)
+
 # AUTO disables a missing dependency; explicit ON treats it as an error.
-set(ERIKSLUND_HTTP_TLS "AUTO" CACHE STRING "TLS 1.3 via OpenSSL 3 (AUTO/ON/OFF)")
+set(ERIKSLUND_HTTP_TLS "AUTO" CACHE STRING
+    "TLS 1.3 via OpenSSL ${ERIKSLUND_HTTP_MIN_OPENSSL_VERSION} or later (AUTO/ON/OFF)")
 set_property(CACHE ERIKSLUND_HTTP_TLS PROPERTY STRINGS AUTO ON OFF)
 
 set(ERIKSLUND_HTTP_ZLIB "AUTO" CACHE STRING "gzip response encoding via zlib (AUTO/ON/OFF)")
@@ -92,15 +97,29 @@ find_package(Threads REQUIRED)
 
 set(ERIKSLUND_HTTP_OPENSSL_VERSION "")
 set(_openssl_found OFF)
+set(_openssl_too_old "")
 if(NOT ERIKSLUND_HTTP_TLS STREQUAL "OFF")
-    find_package(OpenSSL 3.0 QUIET COMPONENTS SSL Crypto)
+    find_package(OpenSSL ${ERIKSLUND_HTTP_MIN_OPENSSL_VERSION} QUIET COMPONENTS SSL Crypto)
     if(OpenSSL_FOUND)
         set(_openssl_found ON)
         set(ERIKSLUND_HTTP_OPENSSL_VERSION "${OPENSSL_VERSION}")
+    elseif(OPENSSL_VERSION)
+        # FindOpenSSL keeps the version it rejected, so name it instead of saying "not found".
+        set(_openssl_too_old "${OPENSSL_VERSION}")
     endif()
+endif()
+if(_openssl_too_old AND ERIKSLUND_HTTP_TLS STREQUAL "ON")
+    message(FATAL_ERROR
+        "ERIKSLUND_HTTP_TLS=ON but the OpenSSL found is ${_openssl_too_old}; "
+        "${ERIKSLUND_HTTP_MIN_OPENSSL_VERSION} or later is required, and the newest release is "
+        "recommended. Point OPENSSL_ROOT_DIR at a newer OpenSSL.")
 endif()
 erikslund_http_resolve_tristate("${ERIKSLUND_HTTP_TLS}" ${_openssl_found} "TLS"
                                 ERIKSLUND_HTTP_TLS_01 ERIKSLUND_HTTP_TLS_REASON)
+if(_openssl_too_old AND NOT ERIKSLUND_HTTP_TLS_01)
+    set(ERIKSLUND_HTTP_TLS_REASON
+        "OpenSSL ${_openssl_too_old} is older than ${ERIKSLUND_HTTP_MIN_OPENSSL_VERSION}")
+endif()
 
 # Prefer an installed package, then headers, then the pinned source release.
 set(ERIKSLUND_HTTP_GLAZE_VERSION "")
@@ -120,14 +139,14 @@ else()
     else()
         FetchContent_Declare(
             glaze
-            URL https://codeload.github.com/stephenberry/glaze/tar.gz/refs/tags/v8.3.0
-            URL_HASH SHA256=6a8f97f5cdb8df5c87f1b32710679585f3f1a577b67bb66150f2516072e00317
+            URL https://codeload.github.com/stephenberry/glaze/tar.gz/refs/tags/v9.1.0
+            URL_HASH SHA256=55f8a675397c505f9bee6c160e1c26b0085868f185d04d7a7727531fdbff4bd4
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
         FetchContent_MakeAvailable(glaze)
         if(TARGET glaze::glaze)
             set(_glaze_found ON)
             set(ERIKSLUND_HTTP_GLAZE_VIA "fetched")
-            set(ERIKSLUND_HTTP_GLAZE_VERSION "8.3.0 (fetched)")
+            set(ERIKSLUND_HTTP_GLAZE_VERSION "9.1.0 (fetched)")
         endif()
     endif()
 endif()
@@ -199,7 +218,8 @@ target_include_directories(
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 target_link_libraries(erikslund_http PUBLIC Threads::Threads)
-if(ERIKSLUND_HTTP_STACKTRACE)
+# libstdc++exp provides both stacktrace and the default contract handler.
+if(ERIKSLUND_HTTP_STACKTRACE OR ERIKSLUND_HTTP_CONTRACTS)
     target_link_libraries(erikslund_http PUBLIC stdc++exp)
 endif()
 
@@ -221,6 +241,10 @@ endif()
 
 target_compile_options(erikslund_http PRIVATE -fhardened -ftrivial-auto-var-init=zero)
 target_link_options(erikslund_http INTERFACE -Wl,-z,relro -Wl,-z,now)
+
+set_target_properties(erikslund_http PROPERTIES INTERFACE_POSITION_INDEPENDENT_CODE ON)
+target_link_options(erikslund_http INTERFACE
+                    $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-pie>)
 
 # _FORTIFY_SOURCE requires optimization; keep the level private to this library.
 target_compile_options(
@@ -344,6 +368,7 @@ if(ERIKSLUND_HTTP_INSTALL)
 
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/erikslund-http-config.cmake
                   ${CMAKE_CURRENT_BINARY_DIR}/erikslund-http-config-version.cmake
+                  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedAssets.cmake
             DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/erikslund-http)
 
     if(NOT ERIKSLUND_HTTP_GLAZE_FIND_DEPENDENCY)

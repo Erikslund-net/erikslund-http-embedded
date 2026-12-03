@@ -32,10 +32,17 @@ target_include_directories(
 target_compile_definitions(erikslund_http_tests PRIVATE
                            ERIKSLUND_HTTP_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/support/embed_fixture.cmake)
+erikslund_http_add_embed_fixture(erikslund_http_tests)
+
 target_compile_options(erikslund_http_tests PRIVATE -Wall -Wextra -Wno-maybe-uninitialized)
 
 # doctest macros legitimately shadow their enclosing case's locals.
 target_compile_options(erikslund_http_tests PRIVATE -Wno-shadow)
+
+# GCC warns about the test allocator's malloc/free replacements.
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/test_reactor_adversarial.cpp PROPERTIES
+                            COMPILE_OPTIONS -Wno-mismatched-new-delete)
 
 if(ERIKSLUND_HTTP_CONTRACTS)
     # Record a violated test contract without terminating the remaining suites.
@@ -47,7 +54,7 @@ endif()
 
 if(ERIKSLUND_HTTP_TLS_01)
     if(NOT TARGET OpenSSL::SSL)
-        find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
+        find_package(OpenSSL ${ERIKSLUND_HTTP_MIN_OPENSSL_VERSION} REQUIRED COMPONENTS SSL Crypto)
     endif()
     target_link_libraries(erikslund_http_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 
@@ -57,5 +64,17 @@ endif()
 
 target_link_options(erikslund_http_tests PRIVATE -rdynamic)
 
-add_test(NAME unit COMMAND erikslund_http_tests)
-set_tests_properties(unit PROPERTIES TIMEOUT ${ERIKSLUND_HTTP_TEST_TIMEOUT_SECONDS})
+function(erikslund_http_add_test_run name filter)
+    add_test(NAME ${name}
+        COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:erikslund_http_tests>"
+            "-DTEST_FILTER=${filter}"
+            -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/support/run_doctest.cmake")
+    set_tests_properties(${name} PROPERTIES TIMEOUT ${ERIKSLUND_HTTP_TEST_TIMEOUT_SECONDS})
+endfunction()
+
+erikslund_http_add_test_run(unit "--test-suite-exclude=descriptor pressure,resident memory")
+erikslund_http_add_test_run(descriptor_pressure "--test-suite=descriptor pressure")
+erikslund_http_add_test_run(resident_memory "--test-suite=resident memory")
+set_tests_properties(descriptor_pressure resident_memory PROPERTIES
+                     LABELS resource-pressure RUN_SERIAL TRUE)

@@ -1,5 +1,6 @@
 #include "internal/transport.hpp"
 
+#include <chrono>
 #include <optional>
 #include <span>
 #include <string>
@@ -55,6 +56,12 @@ std::string_view transport_alpn_selected(const Transport& transport) noexcept {
 std::optional<std::string> transport_peer_certificate_subject(const Transport& transport) {
     return visit_transport(transport,
                            [](const auto& active) { return active.peer_certificate_subject(); });
+}
+
+std::optional<std::chrono::seconds> transport_peer_certificate_time_left(
+    const Transport& transport) noexcept {
+    return visit_transport(transport,
+                           [](const auto& active) { return active.peer_certificate_time_left(); });
 }
 
 int transport_fd(const Transport& transport) noexcept {

@@ -7,9 +7,10 @@ set -euo pipefail
 : "${SMOKE_PATHS:=subdirectory fetchcontent install}"
 : "${BUILD_TYPE:=}"
 : "${TLS:=}"
-: "${GLAZE:=}"
 : "${ZLIB:=}"
-: "${EXPERIMENTAL:=}"
+: "${CONTRACTS:=}"
+: "${REFLECTION:=}"
+: "${STACKTRACE:=}"
 
 # Separate ports avoid TIME_WAIT collisions between paths.
 SUBDIRECTORY_PORT=8080
@@ -19,8 +20,10 @@ INSTALL_PORT=8082
 READINESS_TIMEOUT_SECONDS=15
 REQUEST_TIMEOUT_SECONDS=10
 
+EMBEDDED_ASSET_BODY="embedded by the consumer"
+
 library_options=()
-for option_name in TLS GLAZE ZLIB EXPERIMENTAL; do
+for option_name in TLS ZLIB CONTRACTS REFLECTION STACKTRACE; do
     option_value=${!option_name}
     if [ -n "$option_value" ]; then
         library_options+=("-DERIKSLUND_HTTP_$option_name=$option_value")
@@ -48,17 +51,22 @@ write_consumer_main() {
     local source_dir=$1
     local port=$2
 
+    mkdir -p "$source_dir/assets"
+    printf '%s' "$EMBEDDED_ASSET_BODY" >"$source_dir/assets/note.txt"
+
     cat >"$source_dir/main.cpp" <<CPP_END
 #include <cstdio>
 #include <print>
 
 #include "erikslund/http/http.hpp"
+#include "generated/consumer_assets.hpp"
 
 int main() {
     using namespace erikslund::http;
 
     Router router;
     router.get("/", [](const Request&) { return Response::text("consumed\n"); });
+    router.mount("/assets", AssetBundle(generated::consumer_assets()));
 
     ServerOptions options = ServerOptions::on_port($port);
     options.listeners[0].bind_address = "127.0.0.1";
@@ -74,6 +82,14 @@ int main() {
     server.wait();
 }
 CPP_END
+}
+
+verify_consumer_hardening() {
+    local binary=$1
+
+    echo "==> check the executable carries the promised hardening"
+    cmake -DREAD_ELF="$(command -v readelf)" -DBINARY="$binary" \
+        -P "$LIBRARY_DIR/cmake/VerifyElfHardening.cmake"
 }
 
 serve_one_request() {
@@ -124,6 +140,14 @@ serve_one_request() {
         exit 1
     fi
 
+    local asset_body
+    asset_body=$(curl -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
+        "http://127.0.0.1:$port/assets/note.txt")
+    if [ "$asset_body" != "$EMBEDDED_ASSET_BODY" ]; then
+        echo "==> FAIL: the embedded asset answered [$asset_body], not [$EMBEDDED_ASSET_BODY]"
+        exit 1
+    fi
+
     echo "==> stop it by closing its stdin"
     exec 9>&-
     local shutdown_status=0
@@ -155,6 +179,7 @@ add_subdirectory($LIBRARY_DIR erikslund-http)
 
 add_executable(my_service main.cpp)
 target_link_libraries(my_service PRIVATE erikslund::http)
+erikslund_http_embed_assets(TARGET my_service DIR assets VARIABLE consumer_assets)
 CMAKE_END
 
     write_consumer_main "$source_dir" "$SUBDIRECTORY_PORT"
@@ -165,6 +190,7 @@ CMAKE_END
     echo "==> build"
     cmake --build "$build_dir" -j"$(nproc)"
 
+    verify_consumer_hardening "$build_dir/my_service"
     serve_one_request "$build_dir/my_service" "$SUBDIRECTORY_PORT"
     echo "==> OK: a project that only says add_subdirectory built it, ran it and was served by it"
 }
@@ -194,6 +220,7 @@ FetchContent_MakeAvailable(erikslund_http)
 
 add_executable(my_service main.cpp)
 target_link_libraries(my_service PRIVATE erikslund::http)
+erikslund_http_embed_assets(TARGET my_service DIR assets VARIABLE consumer_assets)
 CMAKE_END
 
     write_consumer_main "$source_dir" "$FETCHCONTENT_PORT"
@@ -204,6 +231,7 @@ CMAKE_END
     echo "==> build"
     cmake --build "$build_dir" -j"$(nproc)"
 
+    verify_consumer_hardening "$build_dir/my_service"
     serve_one_request "$build_dir/my_service" "$FETCHCONTENT_PORT"
     echo "==> OK: a project that only says FetchContent built it, ran it and was served by it"
 }
@@ -258,6 +286,7 @@ smoke_install() {
         "$prefix/include/erikslund/http/http.hpp" \
         "$prefix/include/erikslund/http/build_config.hpp" \
         "$package_dir/erikslund-http-config-version.cmake" \
+        "$package_dir/EmbedAssets.cmake" \
         "$targets_file"; do
         if [ ! -f "$required_file" ]; then
             echo "==> FAIL: the installed tree is missing $required_file"
@@ -291,6 +320,7 @@ find_package(erikslund-http 0.1 CONFIG REQUIRED)
 
 add_executable(my_service main.cpp)
 target_link_libraries(my_service PRIVATE erikslund::http)
+erikslund_http_embed_assets(TARGET my_service DIR assets VARIABLE consumer_assets)
 CMAKE_END
 
     write_consumer_main "$source_dir" "$INSTALL_PORT"
@@ -301,6 +331,7 @@ CMAKE_END
     echo "==> build"
     cmake --build "$build_dir" -j"$(nproc)"
 
+    verify_consumer_hardening "$build_dir/my_service"
     serve_one_request "$build_dir/my_service" "$INSTALL_PORT"
     echo "==> OK: a project that only says find_package built it, ran it and was served by it"
 }

@@ -5,12 +5,15 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <expected>
 #include <format>
 #include <latch>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -18,10 +21,13 @@
 #include <utility>
 #include <vector>
 
+#include <sys/resource.h>
+
 #include "erikslund/http/cidr.hpp"
 #include "erikslund/http/contracts.hpp"
 #include "internal/connection.hpp"
 #include "internal/reactor.hpp"
+#include "internal/request_budget.hpp"
 #include "internal/server_metrics.hpp"
 #include "internal/server_state.hpp"
 #include "internal/socket.hpp"
@@ -32,6 +38,10 @@ namespace {
 
 constexpr unsigned char kFirstPrintableAscii = 0x20;
 constexpr unsigned char kAsciiDelete = 0x7F;
+
+constexpr uint64_t kDescriptorsPerReactor = 3;
+
+constexpr uint64_t kApplicationDescriptorHeadroom = 64;
 
 [[nodiscard]] constexpr std::string_view level_name(LogLevel level) noexcept {
     switch (level) {
@@ -87,6 +97,16 @@ void validate_server_options(const ServerOptions& options) {
         throw ServerError("max_connections must be at least 1");
     if (options.max_connections_per_source == 0)
         throw ServerError("max_connections_per_source must be at least 1");
+    if (options.source_ipv4_prefix_bits == 0 ||
+        options.source_ipv4_prefix_bits > kMaxSourceIpv4PrefixBits)
+        throw ServerError(std::format("source_ipv4_prefix_bits must be between 1 and {}",
+                                      kMaxSourceIpv4PrefixBits));
+    if (options.source_ipv6_prefix_bits == 0 ||
+        options.source_ipv6_prefix_bits > kMaxSourceIpv6PrefixBits)
+        throw ServerError(std::format("source_ipv6_prefix_bits must be between 1 and {}",
+                                      kMaxSourceIpv6PrefixBits));
+    if (options.max_buffered_request_bytes == 0)
+        throw ServerError("max_buffered_request_bytes must be at least 1");
     if (options.max_requests_per_connection == 0)
         throw ServerError("max_requests_per_connection must be at least 1");
     if (options.listen_backlog <= 0)
@@ -94,6 +114,7 @@ void validate_server_options(const ServerOptions& options) {
 
     const std::array timeouts{
         std::pair{"handshake_timeout", options.handshake_timeout},
+        std::pair{"first_byte_timeout", options.first_byte_timeout},
         std::pair{"header_timeout", options.header_timeout},
         std::pair{"body_timeout", options.body_timeout},
         std::pair{"write_timeout", options.write_timeout},
@@ -101,9 +122,13 @@ void validate_server_options(const ServerOptions& options) {
         std::pair{"request_deadline", options.request_deadline},
         std::pair{"stream_idle_timeout", options.stream_idle_timeout},
     };
-    for (const auto& [name, timeout] : timeouts)
+    for (const auto& [name, timeout] : timeouts) {
         if (timeout <= std::chrono::milliseconds::zero())
             throw ServerError(std::format("{} must be at least 1 ms", name));
+        if (timeout > kMaxTimeout)
+            throw ServerError(
+                std::format("{} exceeds the {} ms ceiling", name, kMaxTimeout.count()));
+    }
 
     if (options.limits.max_header_count == 0 ||
         options.limits.max_header_count > kMaxParsedHeaders)
@@ -114,6 +139,12 @@ void validate_server_options(const ServerOptions& options) {
         throw ServerError("request line, header block, and target limits must be nonzero");
     if (options.limits.max_target_bytes > options.limits.max_request_line_bytes)
         throw ServerError("max_target_bytes cannot exceed max_request_line_bytes");
+    if (!internal::budget_can_ever_grant_body(options.limits.max_body_bytes,
+                                              options.max_buffered_request_bytes))
+        throw ServerError(std::format(
+            "max_body_bytes ({}) is more than max_buffered_request_bytes ({}) can ever grant, even "
+            "behind the shortest head, so every body of that size would get a 503",
+            options.limits.max_body_bytes, options.max_buffered_request_bytes));
     if (has_control_character(options.server_header))
         throw ServerError("server_header cannot contain control characters");
 
@@ -150,6 +181,24 @@ void validate_server_options(const ServerOptions& options) {
     return std::format("{}://{}:{}/", scheme, host, listener.resolved_port);
 }
 
+[[nodiscard]] std::optional<std::string> descriptor_limit_warning(unsigned max_connections,
+                                                                  unsigned worker_count,
+                                                                  size_t listening_sockets) {
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY)
+        return std::nullopt;
+
+    const uint64_t reserve =
+        worker_count * kDescriptorsPerReactor + listening_sockets + kApplicationDescriptorHeadroom;
+    if (uint64_t{max_connections} + reserve <= limit.rlim_cur)
+        return std::nullopt;
+
+    return std::format("max_connections ({}) plus a reserve of {} exceeds RLIMIT_NOFILE ({}); "
+                       "peers can run this process out of descriptors before the connection cap "
+                       "turns them away",
+                       max_connections, reserve, static_cast<uint64_t>(limit.rlim_cur));
+}
+
 } // namespace
 
 LogSink stderr_log_sink() {
@@ -184,7 +233,15 @@ ServerOptions ServerOptions::on_port_tls(uint16_t port, TlsOptions tls) {
 }
 
 Server::Server(Router router, ServerOptions options)
-    : router_(std::move(router)), options_(std::move(options)) {}
+    : router_(std::move(router)), options_(std::move(options)) {
+    if (!options_.log)
+        options_.log = stderr_log_sink();
+    state_ = std::make_unique<internal::ServerState>(
+        options_.max_connections, options_.max_connections_per_source, options_.log,
+        internal::SourceGrouping{.ipv4_prefix_bits = options_.source_ipv4_prefix_bits,
+                                 .ipv6_prefix_bits = options_.source_ipv6_prefix_bits},
+        options_.max_buffered_request_bytes);
+}
 
 Server::~Server() {
     stop();
@@ -212,20 +269,17 @@ void Server::start() {
 
     ignore_sigpipe_once();
 
-    if (!options_.log)
-        options_.log = stderr_log_sink();
     if (options_.listeners.empty())
         options_.listeners.push_back(Listener{});
     validate_server_options(options_);
-    state_ = std::make_unique<internal::ServerState>(
-        options_.max_connections, options_.max_connections_per_source, options_.log);
 
     const unsigned worker_count = resolve_worker_count(options_.worker_threads);
 
     std::expected<CidrAllowList, CidrError> parsed_allow_list =
         CidrAllowList::parse(options_.allow_cidrs);
     if (!parsed_allow_list.has_value())
-        throw ServerError("allow_cidrs contains an entry that is not a valid address or prefix");
+        throw ServerError(std::format("allow_cidrs contains an invalid entry: {}",
+                                      cidr_error_message(parsed_allow_list.error())));
 
     const auto allow_list = std::make_shared<CidrAllowList>(std::move(*parsed_allow_list));
 
@@ -242,6 +296,8 @@ void Server::start() {
             const bool per_reactor = options_.reuse_port && !state->is_unix &&
                                      internal::reuse_port_supported();
             state->per_reactor_sockets = per_reactor;
+            if (per_reactor)
+                internal::refuse_occupied_tcp_endpoint(configured.bind_address, configured.port);
 
             const size_t socket_count = per_reactor ? worker_count : 1U;
             uint16_t effective_port = configured.port;
@@ -263,6 +319,7 @@ void Server::start() {
                 state->sockets.push_back(std::move(bound));
             }
 
+            const std::scoped_lock guard(listeners_mutex_);
             listeners_.push_back(std::move(state));
         }
 
@@ -270,6 +327,8 @@ void Server::start() {
             reactors_.push_back(std::make_unique<internal::Reactor>(
                 index, router_, options_, *allow_list, server_metrics_.get(), *state_));
 
+        // Binding fills each listener's reactor list, which a concurrent reload_tls() reads.
+        const std::scoped_lock guard(listeners_mutex_);
         for (const auto& listener : listeners_) {
             for (unsigned index = 0; index < worker_count; ++index) {
                 const bool exclusive = !listener->per_reactor_sockets;
@@ -281,12 +340,21 @@ void Server::start() {
         }
     } catch (...) {
         reactors_.clear();
+        const std::scoped_lock guard(listeners_mutex_);
         listeners_.clear();
         throw;
     }
 
     std::vector<std::pair<LogLevel, std::string>> startup_messages;
-    startup_messages.reserve(listeners_.size() * 2);
+    startup_messages.reserve(listeners_.size() * 2 + 1);
+
+    size_t listening_sockets = 0;
+    for (const auto& listener : listeners_)
+        listening_sockets += listener->sockets.size();
+    if (std::optional<std::string> warning = descriptor_limit_warning(
+            options_.max_connections, worker_count, listening_sockets))
+        startup_messages.emplace_back(LogLevel::Warning, std::move(*warning));
+
     for (const auto& listener : listeners_) {
         const std::string url = listener_url(*listener);
         const std::string_view accept_model = listener->per_reactor_sockets
@@ -345,13 +413,15 @@ void Server::wait() {
         if (worker.joinable())
             worker.join();
 
-    for (const auto& listener : listeners_)
-        listener->release_unix_path();
+    // Reactors hold raw pointers into the listeners, so they go first.
     reactors_.clear();
-    listeners_.clear();
+    {
+        const std::scoped_lock guard(listeners_mutex_);
+        for (const auto& listener : listeners_)
+            listener->release_unix_path();
+        listeners_.clear();
+    }
 
-    if (state_ == nullptr)
-        return;
     if (const std::exception_ptr failure = state_->failure(); failure != nullptr)
         std::rethrow_exception(failure);
 }
@@ -364,15 +434,20 @@ void Server::run(const std::stop_token& stop_token) {
 }
 
 void Server::stop() noexcept {
-    if (state_ != nullptr)
-        state_->request_stop();
+    state_->request_stop();
 }
 
 uint16_t Server::port() const noexcept {
-    return listeners_.empty() ? 0 : listeners_.front()->resolved_port;
+    try {
+        const std::scoped_lock guard(listeners_mutex_);
+        return listeners_.empty() ? 0 : listeners_.front()->resolved_port;
+    } catch (...) {
+        return 0;
+    }
 }
 
 uint16_t Server::port(size_t listener_index) const {
+    const std::scoped_lock guard(listeners_mutex_);
     if (listener_index >= listeners_.size())
         throw ServerError(std::format("listener index {} is out of range; {} configured",
                                       listener_index, listeners_.size()));
@@ -385,6 +460,8 @@ void Server::reload_tls() {
         std::shared_ptr<internal::TlsContext> context;
         std::string url;
     };
+
+    const std::scoped_lock guard(listeners_mutex_);
     std::vector<ReloadedContext> loaded;
     for (const auto& listener : listeners_) {
         if (!listener->config.tls.enabled)
@@ -397,6 +474,10 @@ void Server::reload_tls() {
     for (auto& [listener, context, url] : loaded) {
         listener->tls.store(std::move(context));
         state_->logger().writef(LogLevel::Info, "reloaded the certificate for {}", url);
+        // Clients verified under the old CA or CRL must not keep their connections.
+        if (listener->verifies_client_certificates())
+            for (const std::shared_ptr<internal::WakeState>& wake : listener->reactor_wakes)
+                wake->tls_reloaded();
     }
 }
 

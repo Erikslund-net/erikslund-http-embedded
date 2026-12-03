@@ -2,6 +2,7 @@
 
 #include <sys/uio.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -73,6 +74,9 @@ public:
     [[nodiscard]] bool is_secure() const noexcept { return false; }
     [[nodiscard]] std::string_view alpn_selected() const noexcept { return {}; }
     [[nodiscard]] std::optional<std::string> peer_certificate_subject() const { return std::nullopt; }
+    [[nodiscard]] std::optional<std::chrono::seconds> peer_certificate_time_left() const noexcept {
+        return std::nullopt;
+    }
 
     [[nodiscard]] int fd() const noexcept { return fd_; }
 
@@ -114,6 +118,10 @@ public:
     // substring.
     [[nodiscard]] std::optional<std::string> peer_certificate_subject() const;
 
+    // Time until the verified client's chain or a CRL covering it expires; empty without a
+    // verified certificate. Already past, or unreadable, is zero or less.
+    [[nodiscard]] std::optional<std::chrono::seconds> peer_certificate_time_left() const noexcept;
+
     [[nodiscard]] int fd() const noexcept { return fd_; }
     [[nodiscard]] bool has_ssl() const noexcept { return ssl_ != nullptr; }
 
@@ -143,6 +151,8 @@ using Transport = std::variant<PlainTransport>;
 [[nodiscard]] std::string_view transport_alpn_selected(const Transport& transport) noexcept;
 [[nodiscard]] std::optional<std::string> transport_peer_certificate_subject(
     const Transport& transport);
+[[nodiscard]] std::optional<std::chrono::seconds> transport_peer_certificate_time_left(
+    const Transport& transport) noexcept;
 [[nodiscard]] int transport_fd(const Transport& transport) noexcept;
 
 } // namespace erikslund::http::internal

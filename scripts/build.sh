@@ -18,6 +18,6 @@ docker run --rm \
     -v "$BUILD_VOLUME:/build" \
     -e RUN_TESTS=0 \
     -e BUILD_TYPE -e CLEAN -e BUILD_DIR \
-    -e TLS -e ZLIB -e REFLECTION \
+    -e TLS -e ZLIB -e CONTRACTS -e REFLECTION -e STACKTRACE \
     "$@" \
     "$IMAGE"

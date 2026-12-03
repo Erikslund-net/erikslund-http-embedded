@@ -1,4 +1,5 @@
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -12,11 +13,13 @@
 #include <utility>
 
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <doctest/doctest.h>
 
+#include "erikslund/http/metrics.hpp"
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
@@ -32,11 +35,33 @@ using test::simple_request;
 using test::started_test_server;
 using test::TestClient;
 using test::TestServer;
+using test::wait_until;
 
 constexpr std::string_view kHelloBody = "hello over unix\n";
 constexpr std::string_view kMarkerBytes = "this file belongs to another process\n";
 constexpr std::string_view kSocketFileName = "http.sock";
 constexpr int kOkStatus = 200;
+
+// Larger than any socket buffer, so its write never completes for a peer that takes nothing.
+constexpr std::string_view kStallingRoute = "/stalling";
+constexpr size_t kStallingBodyBytes = 16'777'216;
+constexpr char kStallingBodyByte = 's';
+constexpr std::string_view kOctetStreamContentType = "application/octet-stream";
+
+// Sent once the server has stopped reading, so only its close can take these bytes in.
+constexpr std::string_view kLateInput = "bytes the peer sent after its response stopped moving";
+
+constexpr std::chrono::milliseconds kBriefWriteTimeout{400};
+constexpr std::chrono::milliseconds kSettleBound{10'000};
+constexpr time_t kPeerReceiveTimeoutSeconds = 10;
+constexpr size_t kPeerReadChunkBytes = 65'536;
+constexpr int kOrderlyEnd = 0;
+
+constexpr double kFewerThanOneConnection = 0.5;
+constexpr std::string_view kMetricsPrefix = "unix";
+constexpr std::string_view kActiveMetricName = "connections_active";
+constexpr std::string_view kBytesSentMetricName = "bytes_sent";
+constexpr std::string_view kMetricsHelpText = "unused because the server registers this metric";
 
 class TemporaryUnixDirectory {
 public:
@@ -119,6 +144,54 @@ private:
            response->body == kHelloBody;
 }
 
+[[nodiscard]] Router stalling_router() {
+    static const std::string body(kStallingBodyBytes, kStallingBodyByte);
+    Router router;
+    router.get(kStallingRoute,
+               [](const Request&) { return Response::borrowed(body, kOctetStreamContentType); });
+    return router;
+}
+
+// A raw peer, because the test client reports a reset the same way as an orderly end.
+[[nodiscard]] internal::UniqueFd connect_raw_unix_peer(const std::filesystem::path& path) {
+    const std::string text = path.string();
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (text.empty() || text.size() >= sizeof(address.sun_path))
+        return {};
+    std::memcpy(address.sun_path, text.data(), text.size());
+
+    internal::UniqueFd peer(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!peer ||
+        ::connect(peer.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0)
+        return {};
+    return peer;
+}
+
+[[nodiscard]] bool send_all(int descriptor, std::string_view bytes) {
+    return ::send(descriptor, bytes.data(), bytes.size(), MSG_NOSIGNAL) ==
+           static_cast<ssize_t>(bytes.size());
+}
+
+// Takes everything the server sent, then returns kOrderlyEnd or the errno the stream ended on.
+[[nodiscard]] int read_to_the_end(int descriptor) {
+    timeval budget{};
+    budget.tv_sec = kPeerReceiveTimeoutSeconds;
+    if (::setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &budget, sizeof(budget)) != 0)
+        return errno;
+
+    std::string chunk(kPeerReadChunkBytes, '\0');
+    while (true) {
+        const ssize_t got = ::recv(descriptor, chunk.data(), chunk.size(), 0);
+        if (got > 0)
+            continue;
+        if (got == 0)
+            return kOrderlyEnd;
+        if (errno != EINTR)
+            return errno;
+    }
+}
+
 } // namespace
 
 TEST_SUITE("unix socket adversarial") {
@@ -181,6 +254,39 @@ TEST_CASE("shutdown_never_unlinks_a_path_that_replaced_the_owned_unix_socket") {
     CHECK_FALSE(failure);
     CHECK(std::filesystem::file_size(path, failure) == kMarkerBytes.size());
     CHECK_FALSE(failure);
+}
+
+TEST_CASE("a unix peer that sent more while its response was stuck gets an orderly end, not a "
+          "reset, when the write times out") {
+    const TemporaryUnixDirectory directory;
+    const std::filesystem::path path = directory.socket_path();
+    ServerOptions options = unix_options(path);
+    options.write_timeout = kBriefWriteTimeout;
+
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    TestServer fixture(stalling_router(), std::move(options));
+    fixture.server().install_metrics(registry);
+    fixture.start();
+
+    const internal::UniqueFd peer = connect_raw_unix_peer(path);
+    REQUIRE_MESSAGE(peer, "the raw peer could not reach the Unix listener");
+    REQUIRE(send_all(peer.get(), simple_request("GET", kStallingRoute)));
+
+    const Counter& sent = registry.counter(kBytesSentMetricName, std::string(kMetricsHelpText));
+    REQUIRE_MESSAGE(wait_until([&sent] { return sent.value() > 0; }, kSettleBound),
+                    "the response never started, so there is nothing for the timeout to abandon");
+    REQUIRE(send_all(peer.get(), kLateInput));
+
+    const Gauge& active = registry.gauge(kActiveMetricName, std::string(kMetricsHelpText));
+    REQUIRE_MESSAGE(
+        wait_until([&active] { return active.value() < kFewerThanOneConnection; }, kSettleBound),
+        "the write timeout never closed the connection");
+
+    const int ending = read_to_the_end(peer.get());
+    CHECK_MESSAGE(ending == kOrderlyEnd,
+                  std::format("the stream ended in \"{}\": a Unix socket leaves nothing behind to "
+                              "reset, so its peer must see an orderly end",
+                              std::generic_category().message(ending)));
 }
 
 } // TEST_SUITE("unix socket adversarial")

@@ -1,6 +1,7 @@
 
 #include <doctest/doctest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <format>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,6 +22,12 @@
 #include "erikslund/http/sse.hpp"
 #include "erikslund/http/status.hpp"
 #include "erikslund/http/status_page.hpp"
+
+#if ERIKSLUND_HTTP_ZLIB
+#include <array>
+
+#include <zlib.h>
+#endif
 
 using namespace erikslund::http;
 
@@ -104,6 +112,14 @@ constexpr std::string_view kEscapedScriptInjection = "&lt;script&gt;alert(1)&lt;
 constexpr std::string_view kFixedRowLabel = "listeners";
 constexpr std::string_view kFixedRowValue = "127.0.0.1:8080";
 
+constexpr std::string_view kCountedGaugeName = "counted";
+constexpr std::string_view kCountedGaugeHelp = "A computed gauge that counts how often it runs.";
+constexpr double kCountedGaugeValue = 1.0;
+
+constexpr std::chrono::milliseconds kOutlastsTheCase = std::chrono::hours{1};
+constexpr std::chrono::milliseconds kBriefCacheWindow{20};
+constexpr std::chrono::milliseconds kLongerThanTheCacheWindow{60};
+
 constexpr size_t kProbeCount = 5;
 constexpr size_t kNoFactoryCalls = 0;
 constexpr size_t kOneFactoryCall = 1;
@@ -160,6 +176,64 @@ constexpr size_t kNoSubscribers = 0;
     page.row(kFixedRowLabel, kFixedRowValue);
     return page;
 }
+
+#if ERIKSLUND_HTTP_ZLIB
+constexpr std::string_view kAcceptGzipField = "Accept-Encoding: gzip";
+constexpr std::string_view kAcceptEncodingName = "Accept-Encoding";
+constexpr std::string_view kContentEncodingField = "Content-Encoding";
+constexpr std::string_view kVaryField = "Vary";
+constexpr std::string_view kGzipCoding = "gzip";
+
+// Help text long enough to lift the exposition over the 1 KiB compression floor.
+constexpr size_t kCompressibleHelpBytes = 2'048;
+constexpr char kHelpFillByte = 'h';
+constexpr std::string_view kPaddedMetricName = "padded";
+
+// Compress late in one window, then scrape just after it: a gzip form on its own clock would still
+// serve the first rendering then.
+constexpr std::chrono::milliseconds kGzipCacheWindow{1'000};
+constexpr std::chrono::milliseconds kLateInTheWindow{700};
+constexpr std::chrono::milliseconds kJustPastTheWindow{450};
+
+// inflateInit2 reads a gzip wrapper when 16 is added to the window bits.
+constexpr int kZlibMaxWindowBits = 15;
+constexpr int kGzipWrapperFlag = 16;
+constexpr size_t kInflateChunkBytes = 16'384;
+
+[[nodiscard]] Response dispatch_wire_accepting_gzip(const Router& router, std::string_view target) {
+    const std::string wire = std::format("{} {} HTTP/1.1\r\nHost: {}\r\n{}\r\n\r\n", kGetMethod,
+                                         target, kTestHost, kAcceptGzipField);
+    Request request = parse_or_fail(wire);
+    return router.dispatch(request);
+}
+
+[[nodiscard]] std::string gunzip(std::string_view compressed) {
+    z_stream stream{};
+    REQUIRE(inflateInit2(&stream, kZlibMaxWindowBits + kGzipWrapperFlag) == Z_OK);
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(compressed.data()));
+    stream.avail_in = static_cast<uInt>(compressed.size());
+    std::string out;
+    std::array<char, kInflateChunkBytes> chunk{};
+    int status = Z_OK;
+    while (status == Z_OK) {
+        stream.next_out = reinterpret_cast<Bytef*>(chunk.data());
+        stream.avail_out = static_cast<uInt>(chunk.size());
+        status = inflate(&stream, Z_NO_FLUSH);
+        out.append(chunk.data(), chunk.size() - stream.avail_out);
+    }
+    inflateEnd(&stream);
+    REQUIRE(status == Z_STREAM_END);
+    return out;
+}
+
+// Each rendering differs from the last, because the gauge reports how often it was sampled.
+void register_compressible_series(MetricsRegistry& registry, size_t& renders) {
+    registry.gauge_fn(kCountedGaugeName, std::string(kCountedGaugeHelp),
+                      [&renders] { return static_cast<double>(++renders); });
+    static_cast<void>(registry.counter(std::string(kPaddedMetricName),
+                                       std::string(kCompressibleHelpBytes, kHelpFillByte)));
+}
+#endif
 
 } // namespace
 
@@ -273,12 +347,13 @@ TEST_CASE("the_metrics_route_returns_the_registry_under_the_0_0_4_content_type")
     CHECK(std::string(scrape.body()).contains(kRequestsSeriesLine));
 }
 
-TEST_CASE("the_metrics_route_is_rebuilt_per_scrape_rather_than_cached") {
+TEST_CASE("the_metrics_route_is_rebuilt_per_scrape_when_its_cache_window_is_zero") {
     MetricsRegistry registry{std::string(kMetricsPrefix)};
     Counter& requests = registry.counter(std::string(kRequestsName), std::string(kRequestsHelp));
     Router router;
     ObservabilityOptions options = named_options();
     options.metrics = &registry;
+    options.metrics_cache_ttl = std::chrono::milliseconds::zero();
     mount_observability(router, std::move(options));
 
     const Response before = dispatch_wire(router, kGetMethod, kMetricsPath);
@@ -287,6 +362,160 @@ TEST_CASE("the_metrics_route_is_rebuilt_per_scrape_rather_than_cached") {
     CHECK(before.body() != after.body());
     CHECK(std::string(after.body()).contains(kRequestsSeriesLine));
 }
+
+TEST_CASE("the_metrics_cache_window_is_on_by_default_and_short_beside_a_scrape_interval") {
+    constexpr std::chrono::milliseconds kShortestUsualScrapeInterval{5'000};
+
+    CHECK(ObservabilityOptions{}.metrics_cache_ttl == kDefaultMetricsCacheTtl);
+    CHECK(kDefaultMetricsCacheTtl > std::chrono::milliseconds::zero());
+    CHECK(kDefaultMetricsCacheTtl < kShortestUsualScrapeInterval);
+}
+
+TEST_CASE("text_scrapes_inside_the_cache_window_share_one_rendering") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    size_t renders = 0;
+    registry.gauge_fn(kCountedGaugeName, std::string(kCountedGaugeHelp), [&renders] {
+        ++renders;
+        return kCountedGaugeValue;
+    });
+    Router router;
+    ObservabilityOptions options = named_options();
+    options.metrics = &registry;
+    options.metrics_cache_ttl = kOutlastsTheCase;
+    mount_observability(router, std::move(options));
+
+    const Response first = dispatch_wire(router, kGetMethod, kMetricsPath);
+    for (size_t scrape = 1; scrape < kProbeCount; ++scrape)
+        CHECK(dispatch_wire(router, kGetMethod, kMetricsPath).body() == first.body());
+
+    CHECK_MESSAGE(renders == 1, "each scrape rendered the registry again, so a peer can charge a "
+                                "full render to the reactor for every request it sends");
+}
+
+TEST_CASE("json_scrapes_inside_the_cache_window_share_one_rendering") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    size_t renders = 0;
+    registry.gauge_fn(kCountedGaugeName, std::string(kCountedGaugeHelp), [&renders] {
+        ++renders;
+        return kCountedGaugeValue;
+    });
+    Router router;
+    ObservabilityOptions options = named_options();
+    options.metrics = &registry;
+    options.metrics_cache_ttl = kOutlastsTheCase;
+    mount_observability(router, std::move(options));
+
+    const Response first = dispatch_wire(router, kGetMethod, kMetricsJsonPath);
+    for (size_t scrape = 1; scrape < kProbeCount; ++scrape)
+        CHECK(dispatch_wire(router, kGetMethod, kMetricsJsonPath).body() == first.body());
+
+    CHECK(renders == 1);
+}
+
+TEST_CASE("scrapes held at the same time inside the cache window share the rendering's bytes") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    static_cast<void>(registry.counter(std::string(kRequestsName), std::string(kRequestsHelp)));
+    Router router;
+    ObservabilityOptions options = named_options();
+    options.metrics = &registry;
+    options.metrics_cache_ttl = kOutlastsTheCase;
+    mount_observability(router, std::move(options));
+
+    for (const std::string_view path : {kMetricsPath, kMetricsJsonPath}) {
+        CAPTURE(path);
+        std::vector<Response> held;
+        for (size_t scrape = 0; scrape < kProbeCount; ++scrape)
+            held.push_back(dispatch_wire(router, kGetMethod, path));
+        for (const Response& scrape : held)
+            CHECK_MESSAGE(scrape.body().data() == held.front().body().data(),
+                          "each held scrape copied the rendering, so stalled scrapes multiply it");
+    }
+}
+
+TEST_CASE("a held scrape keeps its own rendering after the cache window moves on") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    Counter& requests = registry.counter(std::string(kRequestsName), std::string(kRequestsHelp));
+    Router router;
+    ObservabilityOptions options = named_options();
+    options.metrics = &registry;
+    options.metrics_cache_ttl = kBriefCacheWindow;
+    mount_observability(router, std::move(options));
+
+    const Response held = dispatch_wire(router, kGetMethod, kMetricsPath);
+    const std::string held_bytes(held.body());
+    requests.increment();
+    std::this_thread::sleep_for(kLongerThanTheCacheWindow);
+
+    const Response fresh = dispatch_wire(router, kGetMethod, kMetricsPath);
+    REQUIRE(std::string(fresh.body()).contains(kRequestsSeriesLine));
+    CHECK_MESSAGE(held.body() == held_bytes,
+                  "a scrape still being written lost its bytes when the cache rendered again");
+}
+
+TEST_CASE("a_scrape_after_the_cache_window_sees_the_values_recorded_during_it") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    Counter& requests = registry.counter(std::string(kRequestsName), std::string(kRequestsHelp));
+    Router router;
+    ObservabilityOptions options = named_options();
+    options.metrics = &registry;
+    options.metrics_cache_ttl = kBriefCacheWindow;
+    mount_observability(router, std::move(options));
+
+    const Response before = dispatch_wire(router, kGetMethod, kMetricsPath);
+    requests.increment();
+    std::this_thread::sleep_for(kLongerThanTheCacheWindow);
+
+    const Response after = dispatch_wire(router, kGetMethod, kMetricsPath);
+    CHECK(before.body() != after.body());
+    CHECK(std::string(after.body()).contains(kRequestsSeriesLine));
+}
+
+#if ERIKSLUND_HTTP_ZLIB
+TEST_CASE("a gzip scrape of the metrics is the identity rendering compressed and marked") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    size_t renders = 0;
+    register_compressible_series(registry, renders);
+    Router router;
+    ObservabilityOptions options = named_options();
+    options.metrics = &registry;
+    options.metrics_cache_ttl = kOutlastsTheCase;
+    mount_observability(router, std::move(options));
+
+    for (const std::string_view path : {kMetricsPath, kMetricsJsonPath}) {
+        CAPTURE(path);
+        const Response identity = dispatch_wire(router, kGetMethod, path);
+        const Response compressed = dispatch_wire_accepting_gzip(router, path);
+        CHECK(header_value(compressed, kContentEncodingField) == kGzipCoding);
+        CHECK(header_value(compressed, kVaryField).contains(kAcceptEncodingName));
+        CHECK(compressed.body().size() < identity.body().size());
+        CHECK_MESSAGE(gunzip(compressed.body()) == identity.body(),
+                      "the gzip scrape unpacked to something other than the identity rendering");
+    }
+}
+
+TEST_CASE("a gzip scrape follows the identity rendering once the cache window moves on") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
+    size_t renders = 0;
+    register_compressible_series(registry, renders);
+    Router router;
+    ObservabilityOptions options = named_options();
+    options.metrics = &registry;
+    options.metrics_cache_ttl = kGzipCacheWindow;
+    mount_observability(router, std::move(options));
+
+    const Response first = dispatch_wire(router, kGetMethod, kMetricsPath);
+    std::this_thread::sleep_for(kLateInTheWindow);
+    const Response late = dispatch_wire_accepting_gzip(router, kMetricsPath);
+    REQUIRE(gunzip(late.body()) == first.body());
+    std::this_thread::sleep_for(kJustPastTheWindow);
+
+    const Response refreshed = dispatch_wire(router, kGetMethod, kMetricsPath);
+    REQUIRE_MESSAGE(refreshed.body() != first.body(), "the identity cache did not render again");
+    const Response compressed = dispatch_wire_accepting_gzip(router, kMetricsPath);
+    CHECK_MESSAGE(gunzip(compressed.body()) == refreshed.body(),
+                  "the gzip form kept serving a rendering the identity cache had replaced");
+}
+#endif
 
 TEST_CASE("the_metrics_json_route_mirrors_the_registry") {
     MetricsRegistry registry{std::string(kMetricsPrefix)};

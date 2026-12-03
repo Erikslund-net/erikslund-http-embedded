@@ -241,6 +241,107 @@ TEST_CASE("a_rule_written_in_ipv4_mapped_notation_matches_a_native_ipv4_peer") {
     CHECK_FALSE(list.allows(peer_from_text("11.0.0.0", ArrivedAs::Ipv4)));
 }
 
+TEST_CASE("an_ipv4_mapped_rule_with_a_prefix_below_ninety_six_is_refused") {
+    for (const std::string_view entry :
+         {"::ffff:10.0.0.1/32", "::ffff:10.0.0.0/8", "::ffff:10.0.0.0/95", "::ffff:10.0.0.0/0",
+          "::ffff:a00:1/32", "::FFFF:10.0.0.1/32", "0:0:0:0:0:ffff:10.0.0.1/80"}) {
+        CAPTURE(entry);
+        CHECK(rejection_of(entry) == CidrError::PrefixAdmitsEveryIpv4Peer);
+    }
+}
+
+TEST_CASE("an_ipv6_rule_whose_range_covers_the_ipv4_mapped_block_is_refused") {
+    for (const std::string_view entry : {"::/0", "::/1", "::/8", "::/32", "::/80", "::8000:0:0/81",
+                                         "::ff00:0:0/88", "::fffe:0:0/95", "0::1/16"}) {
+        CAPTURE(entry);
+        CHECK(rejection_of(entry) == CidrError::PrefixAdmitsEveryIpv4Peer);
+    }
+}
+
+TEST_CASE("a_mapped_rule_at_prefix_ninety_six_with_any_ipv4_bits_set_is_refused") {
+    for (const std::string_view entry :
+         {"::ffff:10.0.0.0/96", "::ffff:0.0.0.1/96", "::ffff:128.0.0.0/96", "::ffff:a00:0/96",
+          "::FFFF:255.255.255.255/96", "0:0:0:0:0:ffff:10.0.0.1/96"}) {
+        CAPTURE(entry);
+        CHECK(rejection_of(entry) == CidrError::PrefixAdmitsEveryIpv4Peer);
+    }
+}
+
+TEST_CASE("the_whole_ipv4_mapped_block_written_with_no_ipv4_bits_set_admits_every_ipv4_peer") {
+    for (const std::string_view entry :
+         {"::ffff:0:0/96", "::ffff:0.0.0.0/96", "0:0:0:0:0:ffff:0:0/96"}) {
+        CAPTURE(entry);
+        const CidrAllowList every_ipv4 = parsed_allow_list({std::string(entry)});
+        REQUIRE(every_ipv4.rules().size() == 1);
+        CHECK(every_ipv4.rules().front().is_v4);
+        CHECK(every_ipv4.allows(peer_from_text("203.0.113.9", ArrivedAs::Ipv4)));
+        CHECK(every_ipv4.allows(peer_from_text("::ffff:10.1.2.3", ArrivedAs::Ipv6)));
+        CHECK_FALSE(every_ipv4.allows(peer_from_text("2001:db8::1", ArrivedAs::Ipv6)));
+    }
+}
+
+TEST_CASE("a_prefix_of_ninety_six_or_longer_on_a_mapped_address_still_names_ipv4_networks") {
+    const PeerAddress inside = peer_from_text("10.1.2.3", ArrivedAs::Ipv4);
+    const PeerAddress outside = peer_from_text("11.1.2.3", ArrivedAs::Ipv4);
+
+    const CidrAllowList every_ipv4 = parsed_allow_list({"::ffff:0:0/96"});
+    REQUIRE(every_ipv4.rules().size() == 1);
+    CHECK(every_ipv4.rules().front().is_v4);
+    CHECK(every_ipv4.allows(outside));
+
+    const CidrAllowList ten_network = parsed_allow_list({"::ffff:10.0.0.0/104"});
+    CHECK(ten_network.allows(inside));
+    CHECK_FALSE(ten_network.allows(outside));
+
+    CHECK(parsed_allow_list({"::ffff:10.1.2.3/128"}).allows(inside));
+    CHECK(parsed_allow_list({"::ffff:10.1.2.3"}).allows(inside));
+}
+
+TEST_CASE("an_ipv6_rule_beside_the_ipv4_mapped_block_is_kept_and_admits_no_ipv4_peer") {
+    const PeerAddress ipv4_peer = peer_from_text("203.0.113.9", ArrivedAs::Ipv4);
+
+    for (const std::string_view entry : {"::/81", "::/96", "::fffe:0:0/96", "fd00::/8",
+                                         "2001:db8::/32", "8000::/1", "::1/128"}) {
+        CAPTURE(entry);
+        CHECK_FALSE(parsed_allow_list({std::string(entry)}).allows(ipv4_peer));
+    }
+}
+
+TEST_CASE("a_dotted_quad_rule_is_not_held_to_the_mapped_block_check_even_at_prefix_zero") {
+    const CidrAllowList every_ipv4 = parsed_allow_list({"0.0.0.0/0"});
+    REQUIRE(every_ipv4.rules().size() == 1);
+    CHECK(every_ipv4.rules().front().is_v4);
+    CHECK(every_ipv4.allows(peer_from_text("203.0.113.9", ArrivedAs::Ipv4)));
+    CHECK_FALSE(every_ipv4.allows(peer_from_text("2001:db8::1", ArrivedAs::Ipv6)));
+}
+
+TEST_CASE("a_dotted_quad_rule_at_prefix_zero_with_ipv4_bits_written_still_admits_every_ipv4_peer") {
+    const PeerAddress outside_every_written_network =
+        peer_from_text("192.168.1.7", ArrivedAs::Ipv4);
+    const PeerAddress ipv6_peer = peer_from_text("2001:db8::1", ArrivedAs::Ipv6);
+
+    for (const std::string_view entry : {"10.1.2.3/0", "203.0.113.9/0", "255.255.255.255/0"}) {
+        CAPTURE(entry);
+        const std::vector<std::string> owned{std::string(entry)};
+        const std::expected<CidrAllowList, CidrError> list = CidrAllowList::parse(owned);
+        REQUIRE_MESSAGE(list.has_value(),
+                        "a dotted-quad rule was held to the check for IPv6 spellings of the "
+                        "mapped block");
+        REQUIRE(list->rules().size() == 1);
+
+        const CidrAllowList::Rule& rule = list->rules().front();
+        CHECK(rule.is_v4);
+        CHECK(rule.prefix_bits == kIpv4RuleOffsetBits);
+        CHECK(rule.network == peer_from_text("0.0.0.0", ArrivedAs::Ipv4).bytes);
+        CHECK(list->allows(outside_every_written_network));
+        CHECK_FALSE(list->allows(ipv6_peer));
+    }
+}
+
+TEST_CASE("an_out_of_range_prefix_on_a_mapped_address_is_still_a_bad_prefix_length") {
+    CHECK(rejection_of("::ffff:10.0.0.1/129") == CidrError::BadPrefixLength);
+}
+
 TEST_CASE("an_empty_allow_list_reports_empty_and_allows_every_peer") {
     const CidrAllowList unconfigured;
     CHECK(unconfigured.empty());

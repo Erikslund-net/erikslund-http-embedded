@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -43,6 +44,8 @@ public:
         return requires_client_certificate_;
     }
 
+    [[nodiscard]] bool requests_kernel_tls() const noexcept;
+
 private:
     TlsContext() = default;
 
@@ -62,14 +65,26 @@ public:
         return context_.load(std::memory_order_acquire);
     }
 
+    // Bump AFTER the swap: a reader then never pairs a new generation with an old context.
     void store(std::shared_ptr<TlsContext> context) noexcept {
         context_.store(std::move(context), std::memory_order_release);
+        generation_.fetch_add(1, std::memory_order_release);
+    }
+
+    // Read BEFORE load(): a connection then carries a generation no newer than its context.
+    [[nodiscard]] uint64_t generation() const noexcept {
+        return generation_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool empty() const noexcept { return load() == nullptr; }
 
 private:
     std::atomic<std::shared_ptr<TlsContext>> context_;
+    std::atomic<uint64_t> generation_{0};
 };
+
+// Seconds until a verified client's chain or a CRL covering it expires; zero when unreadable.
+// A resumption answers from its ticket, so it ends when its full handshake's connection would.
+[[nodiscard]] std::chrono::seconds client_verification_time_left(ssl_st* ssl) noexcept;
 
 } // namespace erikslund::http::internal

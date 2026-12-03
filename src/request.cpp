@@ -99,6 +99,20 @@ inline constexpr unsigned kHexDigitBits = 4;
     return bytes.substr(offset, length);
 }
 
+[[nodiscard]] constexpr size_t find_resuming(std::string_view bytes, std::string_view delimiter,
+                                             size_t& resume_from) noexcept {
+    const size_t found = bytes.find(delimiter, resume_from);
+    if (found != std::string_view::npos) {
+        resume_from = found;
+        return found;
+    }
+    const size_t bytes_of_a_partial_delimiter = delimiter.size() - 1;
+    resume_from = bytes.size() > bytes_of_a_partial_delimiter
+                      ? bytes.size() - bytes_of_a_partial_delimiter
+                      : 0;
+    return std::string_view::npos;
+}
+
 [[nodiscard]] constexpr bool is_decimal_digit(char character) noexcept {
     return character >= '0' && character <= '9';
 }
@@ -761,13 +775,15 @@ std::expected<void, ParseError> internal::RequestParser::parse_head(
     const size_t prologue_bytes = bytes.starts_with(kCrlf) ? kCrlf.size() : 0;
     const std::string_view request_bytes = bytes.substr(prologue_bytes);
 
-    const size_t request_line_end = request_bytes.find(kCrlf);
+    const size_t request_line_end =
+        find_resuming(request_bytes, kCrlf, request_line_search_from_);
     const size_t request_line_bytes =
         request_line_end == std::string_view::npos ? request_bytes.size() : request_line_end;
     if (request_line_bytes > limits.max_request_line_bytes)
         return std::unexpected(ParseError::TargetTooLong);
 
-    const size_t terminator = request_bytes.find(kHeaderTerminator);
+    const size_t terminator =
+        find_resuming(request_bytes, kHeaderTerminator, terminator_search_from_);
     if (terminator == std::string_view::npos) {
         if (request_bytes.size() > limits.max_header_block_bytes)
             return std::unexpected(ParseError::TooManyHeaders);
@@ -898,6 +914,8 @@ void internal::RequestParser::reset() noexcept {
     header_offsets_.clear();
     body_offset_ = 0;
     body_bytes_ = 0;
+    request_line_search_from_ = 0;
+    terminator_search_from_ = 0;
     head_complete_ = false;
 }
 

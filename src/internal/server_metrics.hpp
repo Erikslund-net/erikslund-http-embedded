@@ -10,7 +10,7 @@
 
 namespace erikslund::http::internal {
 
-enum class ConnectionRejection : uint8_t { Limit, SourceLimit, Cidr, Parse, Tls };
+enum class ConnectionRejection : uint8_t { Limit, SourceLimit, Cidr, Parse, Tls, Evicted, Memory };
 
 class ServerMetrics {
 public:
@@ -40,6 +40,8 @@ private:
     Counter* rejected_cidr_ = nullptr;
     Counter* rejected_parse_ = nullptr;
     Counter* rejected_tls_ = nullptr;
+    Counter* rejected_evicted_ = nullptr;
+    Counter* rejected_memory_ = nullptr;
     Counter* bytes_sent_ = nullptr;
     Gauge* request_duration_seconds_sum_ = nullptr;
     Counter* request_duration_count_ = nullptr;

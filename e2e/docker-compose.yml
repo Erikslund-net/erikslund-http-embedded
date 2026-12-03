@@ -17,7 +17,6 @@ x-status-server: &status-server
     context: ..
     dockerfile: e2e/Dockerfile
     target: runtime
-  restart: unless-stopped
   environment:
     STATUS_SERVER_BIND: "::"
   tmpfs:

@@ -1,6 +1,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -13,6 +14,8 @@
 
 #include "erikslund/http/method.hpp"
 #include "erikslund/http/request.hpp"
+#include "internal/buffer.hpp"
+#include "internal/request_parser.hpp"
 
 namespace erikslund::http {
 namespace {
@@ -60,6 +63,14 @@ constexpr size_t kUnhonourableHeaderCount = kMaxParsedHeaders * 4;
 
 constexpr size_t kExtraPrologueCount = 8;
 
+constexpr size_t kOversizedIpLiteralBytes = 4'096;
+
+constexpr std::string_view kLongestIpLiteral = "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]";
+constexpr std::string_view kOneByteTooLongIpLiteral =
+    "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.2550]";
+
+constexpr size_t kSmallHeaderBlockBytes = 1'024;
+
 constexpr uint64_t kFuzzSeed = 20'240'917;
 constexpr size_t kFuzzRounds = 4'000;
 constexpr size_t kMaxMutationsPerRound = 4;
@@ -74,7 +85,8 @@ constexpr unsigned kBitsPerByte = 8;
     return parse_request(bytes, kDefaultLimits);
 }
 
-[[nodiscard]] const char* outcome_name(const std::expected<ParsedRequest, ParseError>& result) {
+[[nodiscard]] std::string_view outcome_name(
+    const std::expected<ParsedRequest, ParseError>& result) {
     if (result.has_value())
         return "<parsed>";
     switch (result.error()) {
@@ -107,7 +119,7 @@ constexpr unsigned kBitsPerByte = 8;
 }
 
 struct RejectionCase {
-    const char* description;
+    std::string_view description;
     std::string bytes;
     ParseError expected;
 };
@@ -207,7 +219,8 @@ void check_all_rejected_with(std::span<const std::string> requests, ParseError e
     return !kBytesNoAuthorityMayCarry.contains(character);
 }
 
-[[nodiscard]] const char* broken_promise_of(const ParsedRequest& parsed, std::string_view bytes) {
+[[nodiscard]] std::optional<std::string_view> broken_promise_of(const ParsedRequest& parsed,
+                                                                std::string_view bytes) {
     const Request& request = parsed.request;
     if (parsed.consumed_bytes > bytes.size())
         return "consumed_bytes ran past the buffer";
@@ -242,7 +255,7 @@ void check_all_rejected_with(std::span<const std::string> requests, ParseError e
         if (!view_lies_inside(field.name, bytes) || !view_lies_inside(field.value, bytes))
             return "a header views memory outside the buffer";
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 class SeededGenerator {
@@ -711,6 +724,36 @@ TEST_CASE("refuses_a_host_that_is_not_one_hostname_and_at_most_one_port") {
     check_each_rejection(control_bytes);
 }
 
+TEST_CASE("refuses_a_host_ip_literal_far_longer_than_the_buffer_it_is_copied_into") {
+    const std::string oversized = "[" + repeated(kOversizedIpLiteralBytes, 'a') + "]";
+    const RejectionCase cases[] = {
+        {"a Host field", get_with_host(oversized), ParseError::MalformedHost},
+        {"a Host field with a port", get_with_host(oversized + ":8080"), ParseError::MalformedHost},
+    };
+    check_each_rejection(cases);
+}
+
+TEST_CASE("accepts_the_longest_ip_literal_there_is_and_refuses_one_byte_more") {
+    const std::string longest = get_with_host(kLongestIpLiteral);
+    const auto accepted = parse(longest);
+    REQUIRE_MESSAGE(accepted.has_value(), "unexpected ", outcome_name(accepted));
+    CHECK(accepted->request.authority() == kLongestIpLiteral);
+
+    const std::string too_long = get_with_host(kOneByteTooLongIpLiteral);
+    const auto refused = parse(too_long);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK_MESSAGE(refused.error() == ParseError::MalformedHost, "-> ", outcome_name(refused));
+}
+
+TEST_CASE("refuses_bytes_between_an_ip_literal_and_what_would_otherwise_be_its_port") {
+    const std::string cases[] = {
+        get_with_host("[::1]x80"),
+        get_with_host("[::1]-443"),
+        get_with_host("[fd00::1]_8080"),
+    };
+    check_all_rejected_with(cases, ParseError::MalformedHost);
+}
+
 TEST_CASE("accepts_every_authority_shape_a_real_client_sends_and_hands_it_back_unchanged") {
     const std::string_view hosts[] = {
         "pool.example",   "POOL.EXAMPLE",      "pool.example.",      "localhost",
@@ -756,6 +799,15 @@ TEST_CASE("takes_the_authority_from_an_absolute_form_target_and_refuses_a_host_c
          ParseError::MalformedHost},
     };
     check_each_rejection(cases);
+}
+
+TEST_CASE("refuses_a_malformed_absolute_form_authority_with_no_host_field_to_compare_it_to") {
+    const std::string cases[] = {
+        "GET http://user@real.example/admin HTTP/1.0\r\n\r\n",
+        "GET http://real.example:0/admin HTTP/1.0\r\n\r\n",
+        "GET http://[::1/admin HTTP/1.0\r\n\r\n",
+    };
+    check_all_rejected_with(cases, ParseError::MalformedHost);
 }
 
 TEST_CASE("refuses_an_absolute_form_target_that_names_no_authority_at_all") {
@@ -866,6 +918,16 @@ TEST_CASE("answers_unsupported_version_only_for_a_version_whose_shape_it_underst
     check_all_rejected_with(cases, ParseError::UnsupportedVersion);
 }
 
+TEST_CASE("refuses_a_version_whose_digits_are_not_digits_as_malformed_and_not_unsupported") {
+    const std::string cases[] = {
+        "GET /status HTTP/x.1\r\n\r\n",
+        "GET /status HTTP/1.x\r\n\r\n",
+        "GET /status HTTP/ .1\r\n\r\n",
+        "GET /status HTTP/1. \r\n\r\n",
+    };
+    check_all_rejected_with(cases, ParseError::MalformedRequestLine);
+}
+
 TEST_CASE("tolerates_one_empty_line_before_a_request_and_refuses_a_second") {
     std::string one(kCrlf);
     one += kSeedGet;
@@ -968,6 +1030,44 @@ TEST_CASE("answers_each_exceeded_limit_with_the_error_that_names_that_limit") {
         REQUIRE_MESSAGE(!refused.has_value(), "a body one byte over budget was accepted");
         CHECK_MESSAGE(refused.error() == ParseError::BodyTooLarge, "-> ", outcome_name(refused));
     }
+}
+
+TEST_CASE("refuses_an_unterminated_header_block_the_moment_it_outgrows_its_budget") {
+    RequestLimits limits;
+    limits.max_header_block_bytes = kSmallHeaderBlockBytes;
+
+    std::string block = "GET /status HTTP/1.1\r\nHost: pool.example\r\nX-Pad: ";
+    block.resize(kSmallHeaderBlockBytes, 'p');
+
+    const auto waiting = parse_request(block, limits);
+    REQUIRE_FALSE(waiting.has_value());
+    CHECK_MESSAGE(waiting.error() == ParseError::NeedsMoreData, "-> ", outcome_name(waiting));
+
+    block.push_back('p');
+    const auto refused = parse_request(block, limits);
+    REQUIRE_MESSAGE(!refused.has_value(), "a block that never ends was parsed");
+    CHECK_MESSAGE(refused.error() == ParseError::TooManyHeaders,
+                  "a peer that never ends its headers must not be buffered until a deadline: ",
+                  outcome_name(refused));
+}
+
+TEST_CASE("a_weight_holding_no_digit_does_not_count_as_refusing_the_coding") {
+    const std::string_view fields[] = {
+        "Accept-Encoding: gzip;q=",
+        "Accept-Encoding: gzip;q=.",
+        "Accept-Encoding: gzip; q = ",
+    };
+    for (const std::string_view field : fields) {
+        const std::string wire = get_with_field(field);
+        const auto parsed = parse(wire);
+        REQUIRE_MESSAGE(parsed.has_value(), field, " -> ", outcome_name(parsed));
+        CHECK_MESSAGE(parsed->request.wants_gzip(), field);
+    }
+
+    const std::string refusing = get_with_field("Accept-Encoding: gzip;q=0");
+    const auto parsed = parse(refusing);
+    REQUIRE(parsed.has_value());
+    CHECK_FALSE(parsed->request.wants_gzip());
 }
 
 TEST_CASE("refuses_a_header_count_above_the_fixed_table_however_the_limit_was_configured") {
@@ -1103,20 +1203,20 @@ TEST_CASE("returns_a_parse_or_incomplete_at_every_truncation_point_and_never_a_t
     const std::string whole = seed_request();
     size_t wrong_outcome_count = 0;
     size_t first_wrong_length = 0;
-    const char* first_wrong_outcome = "";
+    std::string_view first_wrong_outcome;
     for (size_t length = 0; length < whole.size(); ++length) {
         const std::string_view prefix = std::string_view(whole).substr(0, length);
         const auto result = parse(prefix);
-        const char* wrong = nullptr;
+        std::optional<std::string_view> wrong;
         if (result.has_value())
             wrong = broken_promise_of(*result, prefix);
         else if (result.error() != ParseError::NeedsMoreData)
             wrong = outcome_name(result);
-        if (wrong == nullptr)
+        if (!wrong.has_value())
             continue;
         if (wrong_outcome_count++ == 0) {
             first_wrong_length = length;
-            first_wrong_outcome = wrong;
+            first_wrong_outcome = *wrong;
         }
     }
     CHECK_MESSAGE(wrong_outcome_count == 0u, "a prefix of ", first_wrong_length, " bytes answered ",
@@ -1134,7 +1234,7 @@ TEST_CASE("answers_every_seeded_mutation_of_a_valid_request_without_breaking_a_p
 
     size_t broken_count = 0;
     size_t first_broken_round = 0;
-    const char* first_broken_promise = "";
+    std::string_view first_broken_promise;
     size_t accepted_count = 0;
     for (size_t round = 0; round < kFuzzRounds; ++round) {
         std::string mutated = seed;
@@ -1146,12 +1246,12 @@ TEST_CASE("answers_every_seeded_mutation_of_a_valid_request_without_breaking_a_p
         if (!result.has_value())
             continue;
         ++accepted_count;
-        const char* const broken = broken_promise_of(*result, mutated);
-        if (broken == nullptr)
+        const std::optional<std::string_view> broken = broken_promise_of(*result, mutated);
+        if (!broken.has_value())
             continue;
         if (broken_count++ == 0) {
             first_broken_round = round;
-            first_broken_promise = broken;
+            first_broken_promise = *broken;
         }
     }
 
@@ -1161,6 +1261,206 @@ TEST_CASE("answers_every_seeded_mutation_of_a_valid_request_without_breaking_a_p
                   "every mutation was refused, so no parsed request was ever inspected");
     CHECK_MESSAGE(accepted_count < kFuzzRounds,
                   "every mutation was accepted, so no mutation reached the refusing path");
+}
+
+constexpr std::string_view kDripHeadPrefix = "GET / HTTP/1.1\r\nHost: pool.example\r\nX-Fill: ";
+constexpr size_t kDripFillBytes = 12'000;
+constexpr size_t kDripTrials = 3;
+constexpr double kGenerousDripCostRatio = 16.0;
+
+constexpr size_t kAlreadySearchedBytes = 1'000;
+constexpr size_t kPlantedDelimiterOffset = 200;
+constexpr size_t kBytesAfterSearched = 500;
+constexpr size_t kRequestLineLimitBetweenBothLengths = 1'200;
+
+constexpr std::string_view kStraddledHead =
+    "GET /straddle HTTP/1.1\r\nHost: pool.example\r\nX-Note: value\r\n\r\n";
+constexpr std::string_view kStraddledPath = "/straddle";
+
+[[nodiscard]] bool still_needs_more(const std::expected<ParsedRequest, ParseError>& result) {
+    return !result.has_value() && result.error() == ParseError::NeedsMoreData;
+}
+
+[[nodiscard]] std::chrono::nanoseconds cheapest_drip(char fill) {
+    std::string wire(kDripHeadPrefix);
+    const size_t first_read = wire.size();
+    wire.append(kDripFillBytes, fill);
+
+    std::chrono::nanoseconds cheapest = std::chrono::nanoseconds::max();
+    for (size_t trial = 0; trial < kDripTrials; ++trial) {
+        internal::RequestParser parser;
+        bool all_incomplete = true;
+        const auto begun = std::chrono::steady_clock::now();
+        for (size_t end = first_read; end <= wire.size(); ++end)
+            all_incomplete = still_needs_more(parser.parse(std::string_view(wire).substr(0, end),
+                                                           kDefaultLimits)) &&
+                             all_incomplete;
+        const auto spent = std::chrono::steady_clock::now() - begun;
+        REQUIRE_MESSAGE(all_incomplete, "the fill was refused, so no drip was ever measured");
+        cheapest = std::min(cheapest, std::chrono::duration_cast<std::chrono::nanoseconds>(spent));
+    }
+    return cheapest;
+}
+
+TEST_CASE("a head of carriage returns dripped a byte at a time costs about what letters cost") {
+    const std::chrono::nanoseconds letters = cheapest_drip('a');
+    const std::chrono::nanoseconds carriage_returns = cheapest_drip('\r');
+
+    const double ratio = static_cast<double>(carriage_returns.count()) /
+                         static_cast<double>(std::max<int64_t>(letters.count(), 1));
+    CHECK_MESSAGE(ratio < kGenerousDripCostRatio,
+                  "carriage returns stop the delimiter search on every byte, so a read costing "
+                  "far more for them than for letters is going back over bytes it already "
+                  "searched; the ratio was ",
+                  ratio);
+}
+
+TEST_CASE("the search for the blank line never goes back over bytes it has already searched") {
+    internal::RequestParser parser;
+    std::string wire(kAlreadySearchedBytes, 'a');
+    REQUIRE(still_needs_more(parser.parse(wire, kDefaultLimits)));
+
+    wire.replace(kPlantedDelimiterOffset, kBlockTerminator.size(), kBlockTerminator);
+    wire.append(kBytesAfterSearched, 'a');
+
+    const auto result = parser.parse(wire, kDefaultLimits);
+    CHECK_MESSAGE(still_needs_more(result), "the parser searched from the start again and got ",
+                  std::string(outcome_name(result)));
+}
+
+TEST_CASE("the search for the end of the request line never goes back over bytes either") {
+    RequestLimits limits;
+    limits.max_request_line_bytes = kRequestLineLimitBetweenBothLengths;
+
+    internal::RequestParser parser;
+    std::string wire(kAlreadySearchedBytes, 'a');
+    REQUIRE(still_needs_more(parser.parse(wire, limits)));
+
+    wire.replace(kPlantedDelimiterOffset, kCrlf.size(), kCrlf);
+    wire.append(kBytesAfterSearched, 'a');
+
+    const auto result = parser.parse(wire, limits);
+    REQUIRE_FALSE(result.has_value());
+    CHECK_MESSAGE(result.error() == ParseError::TargetTooLong,
+                  "a line end planted in bytes already searched was seen, giving ",
+                  std::string(outcome_name(result)));
+}
+
+TEST_CASE("a terminator is found wherever the reads happen to split it") {
+    for (size_t split = 1; split < kStraddledHead.size(); ++split) {
+        CAPTURE(split);
+        internal::RequestParser parser;
+        REQUIRE(still_needs_more(parser.parse(kStraddledHead.substr(0, split), kDefaultLimits)));
+
+        const auto result = parser.parse(kStraddledHead, kDefaultLimits);
+        REQUIRE_MESSAGE(result.has_value(), "unexpected ", std::string(outcome_name(result)));
+        CHECK(result->request.path() == kStraddledPath);
+    }
+}
+
+TEST_CASE("a head that arrives one byte per read is found on its last byte and no sooner") {
+    internal::RequestParser parser;
+    for (size_t end = 1; end < kStraddledHead.size(); ++end)
+        REQUIRE(still_needs_more(parser.parse(kStraddledHead.substr(0, end), kDefaultLimits)));
+
+    const auto result = parser.parse(kStraddledHead, kDefaultLimits);
+    REQUIRE_MESSAGE(result.has_value(), "unexpected ", std::string(outcome_name(result)));
+    CHECK(result->request.path() == kStraddledPath);
+}
+
+TEST_CASE("a terminator that begins inside a run of carriage returns is still found") {
+    constexpr std::string_view kEndOfRunTerminatorTail = "\n\r\n";
+
+    std::string wire(kDripHeadPrefix);
+    wire.append(kAlreadySearchedBytes, '\r');
+    const size_t run_end = wire.size();
+    wire += kEndOfRunTerminatorTail;
+
+    for (size_t split = run_end - 1; split < wire.size(); ++split) {
+        CAPTURE(split);
+        internal::RequestParser parser;
+        const std::string_view before_split = std::string_view(wire).substr(0, split);
+        REQUIRE(still_needs_more(parser.parse(before_split, kDefaultLimits)));
+
+        const auto result = parser.parse(wire, kDefaultLimits);
+        REQUIRE_FALSE(result.has_value());
+        CHECK_MESSAGE(result.error() == ParseError::MalformedHeader,
+                      "the bare carriage returns are refused once the head is complete, got ",
+                      std::string(outcome_name(result)));
+    }
+}
+
+TEST_CASE("a leading blank line split across reads does not disturb the search") {
+    constexpr std::string_view kWithPrologue =
+        "\r\nGET /straddle HTTP/1.1\r\nHost: pool.example\r\n\r\n";
+
+    for (size_t split = 1; split < kWithPrologue.size(); ++split) {
+        CAPTURE(split);
+        internal::RequestParser parser;
+        REQUIRE(still_needs_more(parser.parse(kWithPrologue.substr(0, split), kDefaultLimits)));
+
+        const auto result = parser.parse(kWithPrologue, kDefaultLimits);
+        REQUIRE_MESSAGE(result.has_value(), "unexpected ", std::string(outcome_name(result)));
+        CHECK(result->request.path() == kStraddledPath);
+    }
+}
+
+TEST_CASE("the next request is searched from its own first byte") {
+    constexpr std::string_view kLongFirstHead =
+        "GET /first HTTP/1.1\r\nHost: pool.example\r\nX-Padding: "
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n";
+    constexpr std::string_view kShortSecondHead = "GET /b HTTP/1.1\r\nHost: h\r\n\r\n";
+    REQUIRE(kShortSecondHead.size() < kLongFirstHead.size() / 2);
+
+    internal::RequestParser parser;
+    REQUIRE(still_needs_more(
+        parser.parse(kLongFirstHead.substr(0, kLongFirstHead.size() - 1), kDefaultLimits)));
+    const auto first = parser.parse(kLongFirstHead, kDefaultLimits);
+    REQUIRE_MESSAGE(first.has_value(), "unexpected ", std::string(outcome_name(first)));
+
+    const auto second = parser.parse(kShortSecondHead, kDefaultLimits);
+    REQUIRE_MESSAGE(second.has_value(), "a position left over from the previous request hid this ",
+                    "one: ", std::string(outcome_name(second)));
+    CHECK(second->request.path() == "/b");
+}
+
+TEST_CASE("a reset parser searches a new head from its first byte") {
+    internal::RequestParser parser;
+    const std::string abandoned(kAlreadySearchedBytes, 'a');
+    REQUIRE(still_needs_more(parser.parse(abandoned, kDefaultLimits)));
+
+    parser.reset();
+
+    const auto result = parser.parse(kStraddledHead, kDefaultLimits);
+    REQUIRE_MESSAGE(result.has_value(), "unexpected ", std::string(outcome_name(result)));
+    CHECK(result->request.path() == kStraddledPath);
+}
+
+TEST_CASE("the search position survives the buffer compacting and growing under it") {
+    constexpr std::string_view kFirstRequest = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+    constexpr size_t kBytesOfSecondHeadSentFirst = 40;
+    constexpr size_t kGrownCapacity = internal::kInitialBufferBytes * 4;
+
+    internal::Buffer buffer(internal::kInitialBufferBytes);
+    buffer.append(kFirstRequest);
+    buffer.append(kStraddledHead.substr(0, kBytesOfSecondHeadSentFirst));
+
+    internal::RequestParser parser;
+    const auto first = parser.parse(buffer.readable(), kDefaultLimits);
+    REQUIRE_MESSAGE(first.has_value(), "unexpected ", std::string(outcome_name(first)));
+    buffer.consume(first->consumed_bytes);
+    REQUIRE(still_needs_more(parser.parse(buffer.readable(), kDefaultLimits)));
+
+    const char* const before_compaction = buffer.read_pointer();
+    buffer.compact();
+    REQUIRE(buffer.read_pointer() != before_compaction);
+    buffer.reserve_exactly(kGrownCapacity);
+
+    buffer.append(kStraddledHead.substr(kBytesOfSecondHeadSentFirst));
+    const auto second = parser.parse(buffer.readable(), kDefaultLimits);
+    REQUIRE_MESSAGE(second.has_value(), "unexpected ", std::string(outcome_name(second)));
+    CHECK(second->request.path() == kStraddledPath);
+    CHECK(second->consumed_bytes == kStraddledHead.size());
 }
 
 } // namespace

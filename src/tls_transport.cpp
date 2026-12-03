@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -30,6 +31,7 @@
 #include "erikslund/http/contracts.hpp"
 #include "erikslund/http/server.hpp"
 #include "internal/logger.hpp"
+#include "internal/tls_context.hpp"
 
 namespace erikslund::http::internal {
 #if ERIKSLUND_HTTP_TLS
@@ -291,7 +293,7 @@ inline constexpr char kRelativeNameEscape = '\\';
 }
 
 // RFC 2253 is reversible; ESC_CTRL and ESC_MSB keep the result printable and safe to log.
-[[nodiscard]] std::optional<std::string> rfc2253_subject(X509_NAME* subject) {
+[[nodiscard]] std::optional<std::string> rfc2253_subject(const X509_NAME* subject) {
     const BioPtr sink(BIO_new(BIO_s_mem()));
     if (!sink)
         return std::nullopt;
@@ -437,10 +439,23 @@ std::optional<std::string> TlsTransport::peer_certificate_subject() const {
     if (!certificate)
         return std::nullopt;
 
-    X509_NAME* const subject = X509_get_subject_name(certificate.get());
+    const X509_NAME* const subject = X509_get_subject_name(certificate.get());
     if (subject == nullptr)
         return std::nullopt;
     return rfc2253_subject(subject);
+}
+
+std::optional<std::chrono::seconds> TlsTransport::peer_certificate_time_left() const noexcept {
+    if (ssl_ == nullptr)
+        return std::nullopt;
+
+    const ErrorQueueDrain drain;
+
+    // The same gate as peer_certificate_subject(): only a verified identity has a lifetime.
+    if ((SSL_get_verify_mode(ssl_) & SSL_VERIFY_PEER) == 0 ||
+        SSL_get_verify_result(ssl_) != X509_V_OK || SSL_get0_peer_certificate(ssl_) == nullptr)
+        return std::nullopt;
+    return client_verification_time_left(ssl_);
 }
 
 #else // ERIKSLUND_HTTP_TLS
@@ -489,6 +504,10 @@ std::string_view TlsTransport::alpn_selected() const noexcept {
 }
 
 std::optional<std::string> TlsTransport::peer_certificate_subject() const {
+    return std::nullopt;
+}
+
+std::optional<std::chrono::seconds> TlsTransport::peer_certificate_time_left() const noexcept {
     return std::nullopt;
 }
 

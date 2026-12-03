@@ -7,6 +7,9 @@
 #include <format>
 #include <fstream>
 #include <ios>
+#include <iterator>
+#include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -18,10 +21,17 @@
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/tls.hpp"
+#include "internal/buffer.hpp"
 
 namespace erikslund::http {
 
 namespace {
+
+constexpr size_t kBodyAtTheBudgetBoundary = 100'000;
+
+[[nodiscard]] std::string shortest_head_for_body(size_t body_bytes) {
+    return std::format("GET / HTTP/1.0\r\nContent-Length:{}\r\n\r\n", body_bytes);
+}
 
 [[nodiscard]] std::string rejection_reason(const ServerConfig& config) {
     try {
@@ -94,6 +104,199 @@ private:
     return {};
 }
 
+[[nodiscard]] std::string file_text(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    REQUIRE(stream.good());
+    return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+}
+
+constexpr std::string_view kExpectedServerHeader = "first";
+
+constexpr std::array kYamlWithContentPastItsDocument{
+    std::string_view{"server_header: \"first\"\n---\nallow_cidrs:\n  - 10.0.0.0/8\n"},
+    std::string_view{"server_header: \"first\"\n---\n"},
+    std::string_view{"server_header: \"first\"\n# between\n--- # second\nallow_cidrs: []\n"},
+    std::string_view{"server_header: \"first\"\n...\ngarbage after the marker\n"},
+    std::string_view{"server_header: \"first\"\n... garbage on the marker line\n"},
+    std::string_view{"server_header: \"first\"\n...\n---\nallow_cidrs:\n  - 10.0.0.0/8\n"},
+    std::string_view{"server_header: \"first\"\n...\nallow_cidrs:\n  - 10.0.0.0/8\n"},
+    std::string_view{"server_header: \"first\"\n...\n%YAML 1.2\n---\nallow_cidrs: []\n"},
+    std::string_view{"server_header: \"first\"\n...\n...\n"},
+    std::string_view{"{server_header: \"first\"}\n---\nallow_cidrs: []\n"},
+    std::string_view{"{server_header: \"first\"}\n  ...\n"},
+    std::string_view{"server_header: \"first\"\n...#not a comment without a space\n"},
+    std::string_view{"allow_cidrs:\n    - 10.0.0.0/8\n  - 10.0.0.1/32\nreuse_port: false\n"},
+    std::string_view{"server_header: \"first\"\n...\n# c\rallow_cidrs: [10.0.0.0/8]\n"},
+    std::string_view{"server_header: \"first\"\r...\r# c\rallow_cidrs: [10.0.0.0/8]\r"},
+    std::string_view{"server_header: \"first\"\n... # c\rallow_cidrs: [10.0.0.0/8]\n"},
+    std::string_view{"server_header: \"first\"\n...\n# c\r---\rallow_cidrs: []\n"},
+};
+
+constexpr std::array kYamlWithAcceptableEndings{
+    std::string_view{"server_header: \"first\"\n...\n"},
+    std::string_view{"---\nserver_header: \"first\"\n...\n"},
+    std::string_view{"server_header: \"first\"\n... # the end\n# a closing comment\n\n"},
+    std::string_view{"server_header: \"first\"\n# a closing comment\n\n"},
+    std::string_view{"server_header: \"first\"\r\n...\r\n"},
+    std::string_view{"server_header: \"first\"\n..."},
+    std::string_view{"{server_header: \"first\"}\n...\n"},
+    std::string_view{"{server_header: \"first\"}  # inline\n\n"},
+    std::string_view{"server_header: \"first\"\r...\r"},
+    std::string_view{"server_header: \"first\"\r# a closing comment\r"},
+    std::string_view{"server_header: \"first\"\r\n... # the end\r\n# a closing comment\r\n"},
+};
+
+constexpr std::array kJsonWithContentPastItsValue{
+    std::string_view{"{\"server_header\": \"first\"}\n{\"allow_cidrs\": [\"10.0.0.0/8\"]}\n"},
+    std::string_view{"{\"server_header\": \"first\"}{\"allow_cidrs\": []}"},
+    std::string_view{"{\"server_header\": \"first\"} trailing garbage\n"},
+    std::string_view{"{\"server_header\": \"first\"}]"},
+    std::string_view{"{\"server_header\": \"first\"}\n// a comment JSON does not have\n"},
+};
+
+constexpr std::array kJsonWithAcceptableEndings{
+    std::string_view{"{\"server_header\": \"first\"}"},
+    std::string_view{"{\"server_header\": \"first\"}\n"},
+    std::string_view{"{\"server_header\": \"first\"}  \r\n\t\n"},
+};
+
+constexpr std::array kYamlWithRepeatedKey{
+    std::string_view{"allow_cidrs:\n  - 10.0.0.0/8\nallow_cidrs: []\n"},
+    std::string_view{"server_header: \"a\"\nserver_header: \"b\"\n"},
+    std::string_view{"limits:\n  max_body_bytes: 1\n  max_body_bytes: 2\n"},
+    std::string_view{"limits:\n  max_body_bytes: 1\nlimits:\n  max_target_bytes: 2\n"},
+    std::string_view{"listeners:\n  - port: 1\n    port: 2\n"},
+    std::string_view{"listeners:\n  - tls:\n      enabled: false\n      enabled: true\n"},
+    std::string_view{"{allow_cidrs: [\"10.0.0.0/8\"], allow_cidrs: []}\n"},
+    std::string_view{"limits: {max_body_bytes: 1, max_body_bytes: 2}\n"},
+    std::string_view{"\"allow_cidrs\": [\"10.0.0.0/8\"]\nallow_cidrs: []\n"},
+    std::string_view{"'allow_cidrs': [\"10.0.0.0/8\"]\n\"allow_cidrs\": []\n"},
+    std::string_view{"\"\\x61llow_cidrs\": [\"10.0.0.0/8\"]\nallow_cidrs: []\n"},
+    std::string_view{"server_header: True Blue\nserver_header: ~/x\n"},
+    std::string_view{"server_header: -5 degrees\nallow_cidrs: []\nallow_cidrs: []\n"},
+    std::string_view{"server_header: ~foo\nlimits:\n  max_body_bytes: 1\n  max_body_bytes: 2\n"},
+    std::string_view{"listeners:\n  - tls:\n      private_key_file: ~/a\n"
+                     "      private_key_file: -5 degrees\n"},
+    std::string_view{"listeners:\n- port: 1\n  port: 2\n"},
+    std::string_view{"listeners:\n- port: 1\n- tls:\n    enabled: false\n    enabled: true\n"},
+    std::string_view{"listeners: [{port: 1, port: 2}]\n"},
+    std::string_view{"limits: !!map\n  max_body_bytes: 1\n  max_body_bytes: 2\n"},
+    std::string_view{"limits: &anchored\n  max_body_bytes: 1\n  max_body_bytes: 2\n"},
+    std::string_view{"listeners:\n  - tls:\n      private_key_file: a\n"
+                     "      certificate_chain_file: -9front\n      private_key_file: b\n"},
+    std::string_view{"limits: {\n  # bytes\n  max_body_bytes: 1,\n  max_body_bytes: 2\n}\n"},
+    std::string_view{"limits: { # a\n  max_body_bytes: 1, # b\n"
+                     "  # c\n  max_body_bytes: 2 # d\n}\n"},
+    std::string_view{"limits: &anchored\n  # bytes\n  max_body_bytes: 1\n  max_body_bytes: 2\n"},
+    std::string_view{"listeners: [{ # first\n  port: 1,\n  # second\n  port: 2\n}]\n"},
+    std::string_view{"listeners: [port: 1, {tls: {enabled: false, enabled: true}}]\n"},
+    std::string_view{"? reuse_port\n: false\nreuse_port: true\n"},
+};
+
+constexpr std::array kPlainScalarsThatResembleOtherYamlTypes{
+    std::string_view{"True Blue"},
+    std::string_view{"TRUE story"},
+    std::string_view{"false positive"},
+    std::string_view{"False alarm"},
+    std::string_view{"Null Island"},
+    std::string_view{"~~"},
+    std::string_view{"~/x"},
+    std::string_view{"~foo bar"},
+    std::string_view{"-1.2.3"},
+    std::string_view{"-.5x"},
+    std::string_view{"-5 degrees"},
+    std::string_view{"1 2"},
+    std::string_view{"1,2"},
+    std::string_view{"-9front"},
+    std::string_view{"~/tls/fullchain.pem"},
+    std::string_view{"~user/tls/fullchain.pem"},
+    std::string_view{"-1/key.pem"},
+};
+
+constexpr std::array kScalarsYamlForbidsUnquoted{
+    std::string_view{"-"},
+    std::string_view{"%x"},
+};
+
+constexpr std::array kYamlShapesWithoutRepeatedKeys{
+    std::string_view{"{server_header: True Blue, reuse_port: false}\n"},
+    std::string_view{"listeners:\n- port: 8081\n- port: 8082\n"},
+    std::string_view{"listeners:\n- port: 8081\n  tls:\n    enabled: false\n- port: 8082\n"},
+    std::string_view{"allow_cidrs:\n- 10.0.0.0/8\n- ::1/128\nreuse_port: false\n"},
+    std::string_view{"allow_cidrs: [10.0.0.0/8, ::1/128]\n"},
+    std::string_view{"allow_cidrs:\n  # first\n  - 10.0.0.0/8 # lan\n\n  - ::1/128\n"},
+    std::string_view{"limits: {max_body_bytes: 5, max_target_bytes: 6}\nreuse_port: false\n"},
+    std::string_view{"limits: !!map\n  max_body_bytes: 5\n"},
+    std::string_view{"limits: &anchored\n  max_body_bytes: 5\nreuse_port: false\n"},
+    std::string_view{"server_header: &named 10.0.0.0/8\nallow_cidrs: [*named]\n"},
+    std::string_view{"server_header: !!str 1\n"},
+    std::string_view{"server_header: >-\n  folded\n  text\nreuse_port: false\n"},
+    std::string_view{"server_header: multi\n  line\nreuse_port: false\n"},
+    std::string_view{"listeners:\n  - tls:\n      group_list: X25519MLKEM768:X25519\n"},
+    std::string_view{"reuse_port: yes\nlisten_backlog: 0x80\n"},
+    std::string_view{"limits: {\n  # bytes\n  max_body_bytes: 1\n}\n"},
+    std::string_view{"limits: { # bytes\n  max_body_bytes: 1\n}\n"},
+    std::string_view{"limits: {\n  max_body_bytes: 1 # bytes\n}\n"},
+    std::string_view{"limits: {\n  max_body_bytes: 1, # bytes\n  max_target_bytes: 6\n}\n"},
+    std::string_view{"limits: {\n  max_body_bytes: 1,\n  # bytes\n  max_target_bytes: 6\n}\n"},
+    std::string_view{"limits: {\n  max_body_bytes: 1\n  # bytes\n}\n"},
+    std::string_view{"{ # top\n  reuse_port: false\n}\n"},
+    std::string_view{"listeners: [{ # first\n  port: 8081\n}]\n"},
+    std::string_view{"listeners:\n  - { # first\n      tls: { # nested\n"
+                     "        enabled: false\n  } }\n"},
+    std::string_view{"limits: &anchored\n  # bytes\n  max_body_bytes: 5\n"},
+    std::string_view{"listeners: [port: 8081, bind_address: a]\n"},
+    std::string_view{"listeners: [port: 8081, port: 8082, port: 8083]\n"},
+};
+
+constexpr size_t kFlowMappingBodyBytes = 5;
+constexpr size_t kFlowMappingTargetBytes = 6;
+
+constexpr std::array kYamlFlowMappingTokens{
+    std::string_view{"{"},
+    std::string_view{"max_body_bytes"},
+    std::string_view{":"},
+    std::string_view{"5"},
+    std::string_view{","},
+    std::string_view{"max_target_bytes"},
+    std::string_view{":"},
+    std::string_view{"6"},
+    std::string_view{"}"},
+};
+
+constexpr std::array kYamlFlowMappingTokensWithRepeatedKey{
+    std::string_view{"{"},
+    std::string_view{"max_body_bytes"},
+    std::string_view{":"},
+    std::string_view{"5"},
+    std::string_view{","},
+    std::string_view{"max_body_bytes"},
+    std::string_view{":"},
+    std::string_view{"6"},
+    std::string_view{"}"},
+};
+
+[[nodiscard]] std::string yaml_limits_with_comment_after_token(
+    std::span<const std::string_view> tokens, size_t commented_token) {
+    std::string text = "limits:";
+    for (size_t index = 0; index < tokens.size(); ++index) {
+        text += ' ';
+        text += tokens[index];
+        if (index == commented_token)
+            text += " # note\n ";
+    }
+    text += '\n';
+    return text;
+}
+
+constexpr std::array kJsonWithRepeatedKey{
+    std::string_view{"{\"allow_cidrs\": [\"10.0.0.0/8\"], \"allow_cidrs\": []}"},
+    std::string_view{"{\"limits\": {\"max_body_bytes\": 1, \"max_body_bytes\": 2}}"},
+    std::string_view{"{\"listeners\": [{\"port\": 1, \"port\": 2}]}"},
+    std::string_view{"{\"listeners\": [{\"tls\": {\"enabled\": false, \"enabled\": true}}]}"},
+    std::string_view{"{\"allow_cidrs\": [\"10.0.0.0/8\"], \"\\u0061llow_cidrs\": []}"},
+};
+
 void check_tls_options_match(const TlsOptions& left, const TlsOptions& right) {
     CHECK(left.enabled == right.enabled);
     CHECK(left.certificate_chain_file == right.certificate_chain_file);
@@ -102,6 +305,7 @@ void check_tls_options_match(const TlsOptions& left, const TlsOptions& right) {
     CHECK(left.private_key_pem == right.private_key_pem);
     CHECK(left.minimum_version == right.minimum_version);
     CHECK(left.client_ca_file == right.client_ca_file);
+    CHECK(left.client_crl_file == right.client_crl_file);
     CHECK(left.require_client_certificate == right.require_client_certificate);
     CHECK(left.alpn_protocols == right.alpn_protocols);
     CHECK(left.group_list == right.group_list);
@@ -129,8 +333,12 @@ void check_options_match(const ServerOptions& left, const ServerOptions& right) 
     CHECK(left.limits.max_body_bytes == right.limits.max_body_bytes);
     CHECK(left.max_connections == right.max_connections);
     CHECK(left.max_connections_per_source == right.max_connections_per_source);
+    CHECK(left.source_ipv4_prefix_bits == right.source_ipv4_prefix_bits);
+    CHECK(left.source_ipv6_prefix_bits == right.source_ipv6_prefix_bits);
+    CHECK(left.max_buffered_request_bytes == right.max_buffered_request_bytes);
     CHECK(left.max_requests_per_connection == right.max_requests_per_connection);
     CHECK(left.handshake_timeout == right.handshake_timeout);
+    CHECK(left.first_byte_timeout == right.first_byte_timeout);
     CHECK(left.header_timeout == right.header_timeout);
     CHECK(left.body_timeout == right.body_timeout);
     CHECK(left.write_timeout == right.write_timeout);
@@ -154,6 +362,7 @@ constexpr std::string_view kEquivalentYaml = R"YAML(listeners:
       private_key_file: ""
       minimum_version: "1.2"
       client_ca_file: ""
+      client_crl_file: "/etc/erikslund/tls/clients.crl"
       require_client_certificate: false
       alpn_protocols: "http/1.1"
       group_list: "X25519MLKEM768"
@@ -199,6 +408,7 @@ constexpr std::string_view kEquivalentJson = R"JSON({
         "private_key_file": "",
         "minimum_version": "1.2",
         "client_ca_file": "",
+        "client_crl_file": "/etc/erikslund/tls/clients.crl",
         "require_client_certificate": false,
         "alpn_protocols": "http/1.1",
         "group_list": "X25519MLKEM768",
@@ -331,6 +541,21 @@ TEST_CASE("to_options refuses mutual tls without a ca bundle to verify against")
     CHECK(reason.find("client_ca_file") != std::string::npos);
 }
 
+TEST_CASE("to_options refuses a client crl file with no ca bundle whose certificates it revokes") {
+    ServerConfig config;
+    ListenerConfig listener;
+    listener.tls.enabled = true;
+    listener.tls.certificate_chain_file = "/etc/erikslund/tls/fullchain.pem";
+    listener.tls.private_key_file = "/etc/erikslund/tls/privkey.pem";
+    listener.tls.client_crl_file = "/etc/erikslund/tls/clients.crl";
+    config.listeners.push_back(listener);
+
+    const std::string reason = rejection_reason(config);
+    REQUIRE_FALSE(reason.empty());
+    CHECK(reason.find("client_crl_file") != std::string::npos);
+    CHECK(reason.find("client_ca_file") != std::string::npos);
+}
+
 TEST_CASE("to_options refuses a malformed cidr entry and names the entry") {
     ServerConfig config;
     config.allow_cidrs = {"10.0.0.0/8", "10.0.0.0/999", "::1/128"};
@@ -351,6 +576,41 @@ TEST_CASE("to_options refuses a cidr entry that is not an address at all") {
     CHECK_FALSE(rejection_reason(two_slashes).empty());
 }
 
+TEST_CASE("to_options refuses a mapped cidr rule with a short prefix and suggests a dotted quad") {
+    ServerConfig config;
+    config.allow_cidrs = {"::ffff:10.0.0.1/32"};
+
+    const std::string reason = rejection_reason(config);
+    REQUIRE_FALSE(reason.empty());
+    CHECK(reason.find("::ffff:10.0.0.1/32") != std::string::npos);
+    CHECK(reason.find("dotted-quad") != std::string::npos);
+}
+
+TEST_CASE("to_options refuses an ipv6 cidr rule whose range admits every ipv4 peer") {
+    ServerConfig config;
+    config.allow_cidrs = {"::/8"};
+
+    const std::string reason = rejection_reason(config);
+    REQUIRE_FALSE(reason.empty());
+    CHECK(reason.find("::/8") != std::string::npos);
+    CHECK(reason.find("every IPv4 peer") != std::string::npos);
+}
+
+TEST_CASE("to_options refuses a mapped cidr rule at prefix ninety six and suggests a dotted quad") {
+    ServerConfig config;
+    config.allow_cidrs = {"::ffff:10.0.0.0/96"};
+
+    const std::string reason = rejection_reason(config);
+    REQUIRE_FALSE(reason.empty());
+    CHECK(reason.find("::ffff:10.0.0.0/96") != std::string::npos);
+    CHECK(reason.find("every IPv4 peer") != std::string::npos);
+    CHECK(reason.find("dotted-quad") != std::string::npos);
+
+    ServerConfig whole_block;
+    whole_block.allow_cidrs = {"::ffff:0:0/96"};
+    CHECK(rejection_reason(whole_block).empty());
+}
+
 TEST_CASE("to_options refuses a timeout of zero because there is no disabled sentinel") {
     ServerConfig config;
     config.header_timeout_ms = 0;
@@ -365,6 +625,77 @@ TEST_CASE("to_options refuses a per-source connection limit of zero") {
     const std::string reason = rejection_reason(config);
     REQUIRE_FALSE(reason.empty());
     CHECK(reason.find("max_connections_per_source") != std::string::npos);
+}
+
+TEST_CASE("to_options refuses an IPv4 source prefix outside what an IPv4 address can mean") {
+    for (const unsigned prefix_bits : {0U, kMaxSourceIpv4PrefixBits + 1}) {
+        ServerConfig config;
+        config.source_ipv4_prefix_bits = prefix_bits;
+        const std::string reason = rejection_reason(config);
+        REQUIRE_FALSE(reason.empty());
+        CHECK(reason.find("source_ipv4_prefix_bits") != std::string::npos);
+    }
+}
+
+TEST_CASE("to_options refuses an IPv6 source prefix outside what an IPv6 address can mean") {
+    for (const unsigned prefix_bits : {0U, kMaxSourceIpv6PrefixBits + 1}) {
+        ServerConfig config;
+        config.source_ipv6_prefix_bits = prefix_bits;
+        const std::string reason = rejection_reason(config);
+        REQUIRE_FALSE(reason.empty());
+        CHECK(reason.find("source_ipv6_prefix_bits") != std::string::npos);
+    }
+}
+
+TEST_CASE("to_options refuses a buffered byte budget of zero because there is no unlimited sentinel") {
+    ServerConfig config;
+    config.max_buffered_request_bytes = 0;
+    const std::string reason = rejection_reason(config);
+    REQUIRE_FALSE(reason.empty());
+    CHECK(reason.find("max_buffered_request_bytes") != std::string::npos);
+}
+
+TEST_CASE("to_options refuses a body limit that no request could ever be granted the budget for") {
+    ServerConfig config;
+    config.max_buffered_request_bytes = shortest_head_for_body(kBodyAtTheBudgetBoundary).size() +
+                                        kBodyAtTheBudgetBoundary - internal::kInitialBufferBytes;
+    config.limits.max_body_bytes = kBodyAtTheBudgetBoundary;
+    CHECK_MESSAGE(rejection_reason(config).empty(),
+                  "the shortest head announcing this body leaves the budget just enough room");
+
+    config.limits.max_body_bytes = kBodyAtTheBudgetBoundary + 1;
+    const std::string reason = rejection_reason(config);
+    REQUIRE_FALSE(reason.empty());
+    CHECK(reason.find("max_body_bytes") != std::string::npos);
+    CHECK(reason.find("max_buffered_request_bytes") != std::string::npos);
+}
+
+TEST_CASE("to_options refuses the largest body limit even under the largest budget") {
+    ServerConfig config;
+    config.max_buffered_request_bytes = std::numeric_limits<size_t>::max();
+    config.limits.max_body_bytes = std::numeric_limits<size_t>::max();
+    CHECK(rejection_reason(config).find("max_body_bytes") != std::string::npos);
+}
+
+TEST_CASE("to_options carries the source grouping and the buffered byte budget across") {
+    ServerConfig config;
+    config.source_ipv4_prefix_bits = 24;
+    config.source_ipv6_prefix_bits = 56;
+    config.max_buffered_request_bytes = 1'234'567;
+
+    const ServerOptions options = to_options(config);
+    CHECK(options.source_ipv4_prefix_bits == 24);
+    CHECK(options.source_ipv6_prefix_bits == 56);
+    CHECK(options.max_buffered_request_bytes == 1'234'567);
+}
+
+TEST_CASE("the shipped defaults give a silent connection less time than a slow one") {
+    const ServerConfig config;
+    CHECK(config.first_byte_timeout_ms < config.header_timeout_ms);
+    CHECK(kDefaultFirstByteTimeout < kDefaultHeaderTimeout);
+    CHECK(config.source_ipv4_prefix_bits == kDefaultSourceIpv4PrefixBits);
+    CHECK(config.source_ipv6_prefix_bits == kDefaultSourceIpv6PrefixBits);
+    CHECK(config.max_buffered_request_bytes == kDefaultMaxBufferedRequestBytes);
 }
 
 TEST_CASE("to_options refuses a header count above the parser's compile-time capacity") {
@@ -409,6 +740,7 @@ TEST_CASE("to_options refuses a server header that would split every response") 
 TEST_CASE("to_options carries every timeout across as milliseconds") {
     ServerConfig config;
     config.handshake_timeout_ms = 1'100;
+    config.first_byte_timeout_ms = 1'050;
     config.header_timeout_ms = 1'200;
     config.body_timeout_ms = 1'300;
     config.write_timeout_ms = 1'400;
@@ -417,6 +749,7 @@ TEST_CASE("to_options carries every timeout across as milliseconds") {
 
     const ServerOptions options = to_options(config);
     CHECK(options.handshake_timeout == std::chrono::milliseconds{1'100});
+    CHECK(options.first_byte_timeout == std::chrono::milliseconds{1'050});
     CHECK(options.header_timeout == std::chrono::milliseconds{1'200});
     CHECK(options.body_timeout == std::chrono::milliseconds{1'300});
     CHECK(options.write_timeout == std::chrono::milliseconds{1'400});
@@ -477,6 +810,7 @@ TEST_CASE("a yaml config and the equivalent json config produce identical server
     CHECK(options.listeners[0].port == 8'080);
     CHECK(options.listeners[0].tls.minimum_version == TlsVersion::Tls12);
     CHECK(options.listeners[0].tls.group_list == "X25519MLKEM768");
+    CHECK(options.listeners[0].tls.client_crl_file == "/etc/erikslund/tls/clients.crl");
     CHECK_FALSE(options.listeners[0].tls.session_tickets);
     CHECK(options.listeners[0].tls.early_data);
     CHECK(options.worker_threads == 3);
@@ -561,6 +895,162 @@ TEST_CASE("a wrong typed value is refused rather than coerced") {
     CHECK_FALSE(boolean.has_value());
 }
 
+TEST_CASE("a yaml file with anything past its first document is refused as malformed yaml") {
+    const TemporaryDirectory directory;
+    for (const std::string_view text : kYamlWithContentPastItsDocument) {
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("tail.yml", text));
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error() == ConfigError::MalformedYaml);
+    }
+}
+
+TEST_CASE("a yaml file may end with one document end marker, comments and blank lines") {
+    const TemporaryDirectory directory;
+    for (const std::string_view text : kYamlWithAcceptableEndings) {
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("ending.yml", text));
+        REQUIRE(loaded.has_value());
+        CHECK(loaded->server_header == kExpectedServerHeader);
+    }
+}
+
+TEST_CASE("a json file with anything past its first value is refused as malformed json") {
+    const TemporaryDirectory directory;
+    for (const std::string_view text : kJsonWithContentPastItsValue) {
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("tail.json", text));
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error() == ConfigError::MalformedJson);
+    }
+}
+
+TEST_CASE("a json file may end with whitespace") {
+    const TemporaryDirectory directory;
+    for (const std::string_view text : kJsonWithAcceptableEndings) {
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("ending.json", text));
+        REQUIRE(loaded.has_value());
+        CHECK(loaded->server_header == kExpectedServerHeader);
+    }
+}
+
+TEST_CASE("a yaml file repeating a key in one mapping is refused however the key is spelled") {
+    const TemporaryDirectory directory;
+    for (const std::string_view text : kYamlWithRepeatedKey) {
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("repeat.yml", text));
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error() == ConfigError::MalformedYaml);
+    }
+}
+
+TEST_CASE("a json file repeating a key in one object is refused however the key is spelled") {
+    const TemporaryDirectory directory;
+    for (const std::string_view text : kJsonWithRepeatedKey) {
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("repeat.json", text));
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error() == ConfigError::MalformedJson);
+    }
+}
+
+TEST_CASE("the same key in two different mappings is not a repeat") {
+    const TemporaryDirectory directory;
+
+    const auto yaml_listeners = load_config(directory.write(
+        "listeners.yml", "listeners:\n"
+                         "  - port: 8081\n    tls:\n      enabled: false\n"
+                         "  - port: 8082\n    tls:\n      enabled: false\n"));
+    REQUIRE(yaml_listeners.has_value());
+    CHECK(yaml_listeners->listeners.size() == 2);
+
+    const auto json_listeners = load_config(directory.write(
+        "listeners.json", R"({"listeners": [{"port": 8081}, {"port": 8082}]})"));
+    REQUIRE(json_listeners.has_value());
+    CHECK(json_listeners->listeners.size() == 2);
+
+    const auto single_pairs = load_config(
+        directory.write("pairs.yml", "listeners: [port: 8081, port: 8082]\n"));
+    REQUIRE(single_pairs.has_value());
+    REQUIRE(single_pairs->listeners.size() == 2);
+    CHECK(single_pairs->listeners[0].port == 8'081);
+    CHECK(single_pairs->listeners[1].port == 8'082);
+}
+
+TEST_CASE("the check for repeated keys leaves each of these legal yaml shapes alone") {
+    const TemporaryDirectory directory;
+    for (const std::string_view text : kYamlShapesWithoutRepeatedKeys) {
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("shape.yml", text));
+        CHECK_MESSAGE(loaded.has_value(), "no key repeats here, so nothing may refuse this file");
+    }
+}
+
+TEST_CASE("a comment between any two tokens of a yaml flow mapping leaves its settings intact") {
+    const TemporaryDirectory directory;
+    for (size_t token = 0; token + 1 < kYamlFlowMappingTokens.size(); ++token) {
+        const std::string text =
+            yaml_limits_with_comment_after_token(kYamlFlowMappingTokens, token);
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("flow.yml", text));
+        REQUIRE_MESSAGE(loaded.has_value(), "a comment is no reason to refuse a file");
+        CHECK(loaded->limits.max_body_bytes == kFlowMappingBodyBytes);
+        CHECK(loaded->limits.max_target_bytes == kFlowMappingTargetBytes);
+    }
+}
+
+TEST_CASE("a yaml flow mapping repeating a key is refused with a comment between any two tokens") {
+    const TemporaryDirectory directory;
+    for (size_t token = 0; token + 1 < kYamlFlowMappingTokensWithRepeatedKey.size(); ++token) {
+        const std::string text =
+            yaml_limits_with_comment_after_token(kYamlFlowMappingTokensWithRepeatedKey, token);
+        CAPTURE(text);
+        const auto loaded = load_config(directory.write("flow.yml", text));
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error() == ConfigError::MalformedYaml);
+    }
+}
+
+TEST_CASE("a key indented short of its mapping is read at the enclosing level rather than lost") {
+    const TemporaryDirectory directory;
+    const auto loaded = load_config(
+        directory.write("short.yml", "limits:\n  max_body_bytes: 1\n reuse_port: false\n"));
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->limits.max_body_bytes == 1);
+    CHECK_FALSE(loaded->reuse_port);
+}
+
+TEST_CASE("text that only looks like a repeated key is not a repeat") {
+    const TemporaryDirectory directory;
+
+    const auto commented = load_config(directory.write(
+        "commented.yml", "# allow_cidrs:\n#   - 10.0.0.0/8\nallow_cidrs: []\n"));
+    REQUIRE(commented.has_value());
+    CHECK(commented->allow_cidrs.empty());
+
+    const auto block_scalar = load_config(directory.write(
+        "scalar.yml", "listeners:\n"
+                      "  - tls:\n"
+                      "      certificate_chain_file: |\n"
+                      "        enabled: true\n"
+                      "        enabled: false\n"));
+    REQUIRE(block_scalar.has_value());
+    REQUIRE(block_scalar->listeners.size() == 1);
+    CHECK(block_scalar->listeners.front().tls.certificate_chain_file.contains("enabled: false"));
+}
+
+TEST_CASE("an allow list added above the active key of the example is refused instead of lost") {
+    const std::filesystem::path example = example_config_path();
+    REQUIRE_FALSE(example.empty());
+
+    const TemporaryDirectory directory;
+    const auto loaded = load_config(directory.write(
+        "edited.yml", "allow_cidrs:\n  - 10.0.0.0/8\n\n" + file_text(example)));
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error() == ConfigError::MalformedYaml);
+}
+
 TEST_CASE("a value the server cannot honour is reported as an invalid value") {
     const TemporaryDirectory directory;
 
@@ -618,6 +1108,86 @@ TEST_CASE("dump_config writes a document the loader reads back unchanged") {
     check_options_match(to_options(*original), to_options(*reloaded_json));
 }
 
+TEST_CASE("dump_config writes json with one indented member per line for a person to read") {
+    const auto dumped = dump_config(ServerConfig{}, "json");
+    REQUIRE(dumped.has_value());
+    CHECK_MESSAGE(dumped->starts_with("{\n"), *dumped);
+
+    const size_t member = dumped->find("\"server_header\": ");
+    REQUIRE_MESSAGE(member != std::string::npos, *dumped);
+    const size_t line_break = dumped->rfind('\n', member);
+    REQUIRE_MESSAGE(line_break != std::string::npos, *dumped);
+    const std::string_view indentation =
+        std::string_view(*dumped).substr(line_break + 1, member - line_break - 1);
+    CHECK_FALSE(indentation.empty());
+    CHECK_MESSAGE(indentation.find_first_not_of(' ') == std::string_view::npos, *dumped);
+}
+
+TEST_CASE("a plain yaml scalar that only resembles another type loads as the text it spells") {
+    const TemporaryDirectory directory;
+    for (const std::string_view scalar : kPlainScalarsThatResembleOtherYamlTypes) {
+        CAPTURE(scalar);
+
+        const auto top_level = load_config(directory.write(
+            "top.yml", std::format("server_header: {}\nreuse_port: false\n", scalar)));
+        REQUIRE_MESSAGE(top_level.has_value(), "a legal string value must not be refused");
+        CHECK(top_level->server_header == scalar);
+        CHECK_FALSE(top_level->reuse_port);
+
+        const auto nested = load_config(directory.write(
+            "nested.yml",
+            std::format("listeners:\n  - port: 1\n    tls:\n      certificate_chain_file: {}\n",
+                        scalar)));
+        REQUIRE_MESSAGE(nested.has_value(), "a legal path value must not be refused");
+        REQUIRE(nested->listeners.size() == 1);
+        CHECK(nested->listeners.front().tls.certificate_chain_file == scalar);
+    }
+}
+
+TEST_CASE("a scalar yaml forbids unquoted loads as the text it spells whether quoted or not") {
+    const TemporaryDirectory directory;
+    for (const std::string_view scalar : kScalarsYamlForbidsUnquoted) {
+        CAPTURE(scalar);
+
+        const auto bare =
+            load_config(directory.write("bare.yml", std::format("server_header: {}\n", scalar)));
+        REQUIRE_MESSAGE(bare.has_value(), "the reader takes this, so the check for repeats must");
+        CHECK(bare->server_header == scalar);
+
+        const auto quoted = load_config(
+            directory.write("quoted.yml", std::format("server_header: \"{}\"\n", scalar)));
+        REQUIRE(quoted.has_value());
+        CHECK(quoted->server_header == scalar);
+    }
+}
+
+TEST_CASE("dump_config output holding a scalar that resembles another type loads back") {
+    const TemporaryDirectory directory;
+    std::vector<std::string_view> scalars(kPlainScalarsThatResembleOtherYamlTypes.begin(),
+                                          kPlainScalarsThatResembleOtherYamlTypes.end());
+    scalars.insert(scalars.end(), kScalarsYamlForbidsUnquoted.begin(),
+                   kScalarsYamlForbidsUnquoted.end());
+
+    for (const std::string_view scalar : scalars) {
+        CAPTURE(scalar);
+
+        ServerConfig original;
+        original.server_header = scalar;
+        ListenerConfig listener;
+        listener.tls.certificate_chain_file = scalar;
+        original.listeners.push_back(listener);
+
+        const auto dumped = dump_config(original, "yaml");
+        REQUIRE(dumped.has_value());
+        const auto reloaded = load_config(directory.write("dumped.yml", *dumped));
+        REQUIRE_MESSAGE(reloaded.has_value(),
+                        "the dump must be loadable by the loader that produced it");
+        CHECK(reloaded->server_header == scalar);
+        REQUIRE(reloaded->listeners.size() == 1);
+        CHECK(reloaded->listeners.front().tls.certificate_chain_file == scalar);
+    }
+}
+
 TEST_CASE("dump_config prints a configuration the loader would refuse") {
     ServerConfig unservable;
     unservable.header_timeout_ms = 0;
@@ -655,6 +1225,7 @@ TEST_CASE("the committed example configuration states the library defaults") {
     CHECK(loaded->listeners[0].tls.private_key_file == default_listener.tls.private_key_file);
     CHECK(loaded->listeners[0].tls.minimum_version == default_listener.tls.minimum_version);
     CHECK(loaded->listeners[0].tls.client_ca_file == default_listener.tls.client_ca_file);
+    CHECK(loaded->listeners[0].tls.client_crl_file == default_listener.tls.client_crl_file);
     CHECK(loaded->listeners[0].tls.require_client_certificate ==
           default_listener.tls.require_client_certificate);
     CHECK(loaded->listeners[0].tls.alpn_protocols == default_listener.tls.alpn_protocols);
@@ -673,8 +1244,12 @@ TEST_CASE("the committed example configuration states the library defaults") {
     CHECK(loaded->limits.max_body_bytes == defaults.limits.max_body_bytes);
     CHECK(loaded->max_connections == defaults.max_connections);
     CHECK(loaded->max_connections_per_source == defaults.max_connections_per_source);
+    CHECK(loaded->source_ipv4_prefix_bits == defaults.source_ipv4_prefix_bits);
+    CHECK(loaded->source_ipv6_prefix_bits == defaults.source_ipv6_prefix_bits);
+    CHECK(loaded->max_buffered_request_bytes == defaults.max_buffered_request_bytes);
     CHECK(loaded->max_requests_per_connection == defaults.max_requests_per_connection);
     CHECK(loaded->handshake_timeout_ms == defaults.handshake_timeout_ms);
+    CHECK(loaded->first_byte_timeout_ms == defaults.first_byte_timeout_ms);
     CHECK(loaded->header_timeout_ms == defaults.header_timeout_ms);
     CHECK(loaded->body_timeout_ms == defaults.body_timeout_ms);
     CHECK(loaded->write_timeout_ms == defaults.write_timeout_ms);

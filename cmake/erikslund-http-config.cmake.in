@@ -8,7 +8,7 @@ find_dependency(Threads)
 
 # Re-find dependencies enabled in the installed static archive.
 if(@ERIKSLUND_HTTP_TLS_01@)
-    find_dependency(OpenSSL 3.0 COMPONENTS SSL Crypto)
+    find_dependency(OpenSSL @ERIKSLUND_HTTP_MIN_OPENSSL_VERSION@ COMPONENTS SSL Crypto)
 endif()
 
 if(@ERIKSLUND_HTTP_ZLIB_01@)
@@ -21,6 +21,7 @@ if(@ERIKSLUND_HTTP_GLAZE_FIND_DEPENDENCY@)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/erikslund-http-targets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/EmbedAssets.cmake")
 
 # Mirror resolved features for consumer-side CMake branches.
 set(erikslund-http_TLS @ERIKSLUND_HTTP_TLS_01@)

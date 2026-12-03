@@ -15,6 +15,8 @@ inline constexpr const char* kDefaultAlpnProtocols = "http/1.1";
 
 inline constexpr const char* kDefaultGroupList = "X25519MLKEM768:X25519:P-256";
 
+inline constexpr const char* kClassicalGroupList = "X25519:P-256";
+
 inline constexpr unsigned kDefaultHstsMaxAgeSeconds = 31'536'000;
 
 // Bounds unauthenticated signature verification work during mTLS handshakes.
@@ -39,7 +41,13 @@ struct TlsOptions {
 
     TlsVersion minimum_version = TlsVersion::Tls13;
 
+    // Non-empty enables client verification. Each open connection then ends after its current
+    // response on a successful reload_tls(), or on client-chain or CRL expiry.
     std::string client_ca_file{};
+
+    // Requires client_ca_file and a current CRL for every CA in the chain. A reload ends every
+    // open connection, revoked or not, because revocation is checked only at the handshake.
+    std::string client_crl_file{};
 
     // When false, offered certificates are verified but may be absent.
     bool require_client_certificate = false;
@@ -47,12 +55,15 @@ struct TlsOptions {
     // Comma-separated; only http/1.1 is currently supported.
     std::string alpn_protocols = kDefaultAlpnProtocols;
 
-    // Empty uses kDefaultGroupList.
+    // Empty prefers kDefaultGroupList and falls back to kClassicalGroupList if unsupported.
     std::string group_list{};
 
+    // Client-chain or CRL expiry forces a full handshake, including on renewed tickets.
+    // Tickets govern new connections only; client_ca_file bounds the open ones.
     bool session_tickets = true;
 
-    // Early data is replayable; enable only for replay-safe routes.
+    // Advertises early data but never serves 0-RTT. Tickets become single-use.
+    // Ignored when client_ca_file is set.
     bool early_data = false;
 
     // Ignored when unsupported.

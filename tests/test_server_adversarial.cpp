@@ -1,5 +1,6 @@
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -30,6 +32,7 @@
 #include "erikslund/http/router.hpp"
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/sse.hpp"
+#include "internal/logger.hpp"
 #include "support/test_client.hpp"
 
 namespace erikslund::http {
@@ -96,7 +99,13 @@ constexpr std::chrono::milliseconds kSettleBudget{10'000};
 constexpr std::string_view kMetricsPrefix = "erikslund_http";
 constexpr std::string_view kAcceptedMetricName = "connections_accepted";
 constexpr std::string_view kActiveMetricName = "connections_active";
-constexpr std::string_view kMetricsHelpText = "read back by the descriptor-leak case";
+constexpr std::string_view kRejectedMetricName = "connections_rejected";
+constexpr std::string_view kMetricsHelpText = "unused because the server registers this metric";
+
+constexpr auto kCapRejectionReasons =
+    std::to_array<std::string_view>({"limit", "source_limit", "evicted"});
+
+constexpr std::string_view kDistinctSourceNetwork = "127.0.1.";
 
 constexpr std::chrono::milliseconds kBulkReadBudget{30'000};
 constexpr std::chrono::milliseconds kOverCapReadBudget{15'000};
@@ -108,6 +117,7 @@ constexpr size_t kOverCapConnectionCount = 32;
 constexpr size_t kConnectionCapHeadroomFactor = 2;
 constexpr size_t kConnectionFloodThreadCount = 4;
 constexpr std::chrono::milliseconds kConnectionFloodWarmup{100};
+constexpr const char* kAddressOutsideTheFlood = "127.0.0.2";
 
 constexpr double kBusyLoopCoreFraction = 0.25;
 
@@ -148,6 +158,23 @@ constexpr int kNotifiedStreamReclaimWriteBudgets = 10;
 constexpr size_t kSubscriberCeiling = 2;
 
 constexpr size_t kHeadRequestCount = 8;
+
+constexpr int kInternalServerErrorStatus = 500;
+constexpr std::string_view kThrowingRoute = "/throws";
+constexpr std::string_view kForgedLogLineMarker = "forged line";
+
+constexpr std::string_view kExceptionTextForgingALogLine =
+    "boom\r\n[error] forged line\x1b[31m\x7f\xc3\xa9";
+
+constexpr size_t kOversizedExceptionBytes = 1'048'576;
+constexpr char kOversizedExceptionByte = 'A';
+constexpr size_t kBoundedLogLineBytes = 512;
+
+constexpr size_t kThrowingRequestCount = internal::kPeerLogBurst * 3;
+constexpr std::string_view kSuppressionNotice = "suppressed";
+
+constexpr unsigned char kFirstPrintableByte = 0x20;
+constexpr unsigned char kAsciiDeleteByte = 0x7F;
 
 
 [[nodiscard]] size_t open_descriptor_count() {
@@ -235,6 +262,23 @@ void flood_listener(const std::stop_token& stop, uint16_t port) {
         text.push_back('\n');
     }
     return text;
+}
+
+[[nodiscard]] Router router_throwing(std::string message) {
+    Router router;
+    router.get(kThrowingRoute, [message = std::move(message)](const Request&) -> Response {
+        throw std::runtime_error(message);
+    });
+    return router;
+}
+
+[[nodiscard]] std::vector<std::string> log_lines_mentioning(const CapturedLog& log,
+                                                            std::string_view needle) {
+    std::vector<std::string> matching;
+    for (std::string& line : log.lines())
+        if (line.contains(needle))
+            matching.push_back(std::move(line));
+    return matching;
 }
 
 [[nodiscard]] bool serves_a_plain_request(uint16_t port) {
@@ -478,10 +522,10 @@ TEST_CASE("disconnects_a_slowloris_client_on_the_request_deadline_not_the_header
     const std::string received = client.read_until_closed();
     CHECK_MESSAGE(client.saw_end_of_stream(),
                   "an expired request must have its descriptor reclaimed");
-    if (!received.empty())
-        CHECK_MESSAGE(std::string_view(received).starts_with("HTTP/1.1 408"),
-                      std::format("the only answer a timed-out request may get is 408, not:\n{}",
-                                  received));
+    CHECK_MESSAGE(std::string_view(received).starts_with("HTTP/1.1 408"),
+                  std::format("a request that had started must be told it timed out with a 408, "
+                              "not:\n{}",
+                              received));
     CHECK(serves_a_plain_request(fixture->port()));
 }
 
@@ -506,11 +550,10 @@ TEST_CASE("a_partial_pipelined_request_starts_its_deadline_before_another_byte_a
     const std::string received = client.read_until_closed(kSlowlorisDisconnectBound);
     CHECK_MESSAGE(client.saw_end_of_stream(),
                   "a buffered request prefix must not inherit the keep-alive idle budget");
-    if (!received.empty())
-        CHECK_MESSAGE(std::string_view(received).starts_with("HTTP/1.1 408"),
-                      std::format("the only answer an expired pipelined request may get is 408, "
-                                  "not:\n{}",
-                                  received));
+    CHECK_MESSAGE(std::string_view(received).starts_with("HTTP/1.1 408"),
+                  std::format("a pipelined request that had started must be told it timed out "
+                              "with a 408, not:\n{}",
+                              received));
     CHECK(serves_a_plain_request(fixture->port()));
 }
 
@@ -742,16 +785,47 @@ TEST_CASE("serves_every_one_of_several_hundred_simultaneous_connections") {
 }
 
 TEST_CASE("the process-wide connection cap holds across several reactors and returns its slots") {
+    MetricsRegistry registry{std::string(kMetricsPrefix)};
     ServerOptions options = loopback_options();
     options.worker_threads = kSeveralWorkers;
     options.max_connections = kTinyConnectionCap;
     options.max_connections_per_source = kTinyConnectionCap;
+    options.first_byte_timeout = kRelaxedPhaseTimeout;
     options.header_timeout = kRelaxedPhaseTimeout;
-    const auto fixture = started_test_server(make_test_router(), std::move(options));
+    TestServer fixture(make_test_router(), std::move(options));
+    fixture.server().install_metrics(registry);
+    fixture.start();
+
+    const Counter& accepted =
+        registry.counter(std::string(kAcceptedMetricName), std::string(kMetricsHelpText));
+    const Gauge& active =
+        registry.gauge(std::string(kActiveMetricName), std::string(kMetricsHelpText));
+    std::vector<const Counter*> turned_away;
+    for (const std::string_view reason : kCapRejectionReasons)
+        turned_away.push_back(&registry.counter(std::string(kRejectedMetricName),
+                                                std::string(kMetricsHelpText),
+                                                {{"reason", std::string(reason)}}));
 
     std::vector<TestClient> clients(kOverCapConnectionCount);
-    for (size_t index = 0; index < kOverCapConnectionCount; ++index)
-        REQUIRE(clients[index].connect(fixture->port()));
+    for (size_t index = 0; index < kOverCapConnectionCount; ++index) {
+        const std::string source = std::format("{}{}", kDistinctSourceNetwork, index + 1);
+        REQUIRE(clients[index].connect_from(source.c_str(), fixture.port()));
+    }
+
+    uint64_t rejected = 0;
+    uint64_t held = 0;
+    const auto settled = [&] {
+        rejected = 0;
+        for (const Counter* counter : turned_away)
+            rejected += counter->value();
+        held = static_cast<uint64_t>(std::max(active.value(), 0.0));
+        return accepted.value() == kOverCapConnectionCount && held <= kTinyConnectionCap &&
+               held + rejected == kOverCapConnectionCount;
+    };
+    CHECK_MESSAGE(wait_until(settled, kSettleBudget),
+                  std::format("of {} connections accepted, {} are held and {} were turned away "
+                              "against a cap of {}",
+                              accepted.value(), held, rejected, kTinyConnectionCap));
 
     const auto phase_deadline = std::chrono::steady_clock::now() + kOverCapReadBudget;
     size_t served = 0;
@@ -775,7 +849,7 @@ TEST_CASE("the process-wide connection cap holds across several reactors and ret
     CHECK(served + refused == kOverCapConnectionCount);
 
     clients.clear();
-    CHECK_MESSAGE(eventually_serves_a_plain_request(fixture->port()),
+    CHECK_MESSAGE(eventually_serves_a_plain_request(fixture.port()),
                   "slots have to come back once the peers holding them are gone");
 }
 
@@ -785,7 +859,7 @@ TEST_CASE("a_sustained_connection_flood_cannot_starve_an_established_connection"
     const auto fixture = started_test_server(make_test_router(), std::move(options));
 
     TestClient established;
-    REQUIRE(established.connect(fixture->port()));
+    REQUIRE(established.connect_from(kAddressOutsideTheFlood, fixture->port()));
     const std::optional<HttpResponse> before =
         established.request(simple_request("GET", "/hello"));
     REQUIRE(before.has_value());
@@ -839,6 +913,32 @@ TEST_CASE("a_peer_that_half_closes_while_a_response_is_stalled_costs_the_reactor
                               write_side_shut, write_side_open));
 }
 
+TEST_CASE("a response still draining after stop costs the reactor no cpu while its peer stalls") {
+    ServerOptions options = loopback_options();
+    options.write_timeout = kUnhurriedWriteTimeout;
+    const auto fixture = started_test_server(make_test_router(), std::move(options));
+    const uint16_t port = fixture->port();
+
+    StalledPeer peer;
+    REQUIRE(peer.connect(port));
+    REQUIRE(peer.send(simple_request("GET", kStallingRoute)));
+    std::this_thread::sleep_for(kSettleBeforeSample);
+
+    Server& server = fixture->server();
+    server.stop();
+    TestClient late;
+    REQUIRE_MESSAGE(wait_until([&late, port] { return !late.connect(port); }),
+                    "the worker never began its drain, so there is nothing to measure");
+    const double burned = core_fraction_over(kCpuSampleWindow);
+
+    peer.disconnect();
+    CHECK_NOTHROW(server.wait());
+    CHECK_MESSAGE(burned < kBusyLoopCoreFraction,
+                  std::format("draining one stalled response after stop burned {:.3f} of a core, "
+                              "so something the drain no longer serves kept waking it",
+                              burned));
+}
+
 TEST_CASE("a_peer_that_half_closes_after_a_complete_request_still_receives_its_response") {
     const auto fixture = started_test_server(make_test_router());
 
@@ -854,31 +954,30 @@ TEST_CASE("a_peer_that_half_closes_after_a_complete_request_still_receives_its_r
     CHECK(response->body == kHelloBody);
 }
 
-TEST_CASE("a_stream_whose_peer_vanished_costs_the_reactor_no_cpu") {
+TEST_CASE("a_stream_whose_peer_keeps_sending_costs_the_reactor_no_cpu") {
     auto source = std::make_shared<SilentStream>();
     Router router = make_test_router();
     router.get(std::string(kStreamRoute),
                [source](const Request&) { return Response::stream(source); });
     const auto fixture = started_test_server(std::move(router));
 
-    {
-        TestClient client;
-        REQUIRE(client.connect(fixture->port()));
-        REQUIRE(client.send_raw(simple_request("GET", kStreamRoute)));
-        const std::optional<HttpResponse> head = client.read_head();
-        REQUIRE_MESSAGE(head.has_value(),
-                        "the stream never opened, so there is nothing to abandon");
-        REQUIRE(head->status_code == kOkStatus);
-    }
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    REQUIRE(client.send_raw(simple_request("GET", kStreamRoute)));
+    const std::optional<HttpResponse> head = client.read_head();
+    REQUIRE_MESSAGE(head.has_value(), "the stream never opened, so there is nothing to measure");
+    REQUIRE(head->status_code == kOkStatus);
+
+    REQUIRE(client.send_raw(simple_request("GET", "/hello")));
 
     std::this_thread::sleep_for(kSettleBeforeSample);
     const double burned = core_fraction_over(kCpuSampleWindow);
     REQUIRE_MESSAGE(!source->detached(),
                     "the connection was reclaimed inside the window, so the number below is not a "
-                    "measurement of what holding an abandoned stream costs");
+                    "measurement of what holding the stream costs");
     CHECK_MESSAGE(burned < kBusyLoopCoreFraction,
-                  std::format("an abandoned stream left the reactor burning {:.3f} of a core, and "
-                              "with no heartbeat to fail there is nothing to end it",
+                  std::format("bytes a subscriber sent after its request left the reactor burning "
+                              "{:.3f} of a core",
                               burned));
 }
 
@@ -892,13 +991,11 @@ TEST_CASE("an_abandoned_event_stream_is_reclaimed_when_no_heartbeat_can_reclaim_
     options.stream_idle_timeout = kBriefStreamIdleTimeout;
     const auto fixture = started_test_server(std::move(router), std::move(options));
 
-    {
-        TestClient client;
-        REQUIRE(client.connect(fixture->port()));
-        REQUIRE(client.send_raw(simple_request("GET", kStreamRoute)));
-        REQUIRE(client.read_head().has_value());
-        REQUIRE(channel.subscriber_count() == 1);
-    }
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    REQUIRE(client.send_raw(simple_request("GET", kStreamRoute)));
+    REQUIRE(client.read_head().has_value());
+    REQUIRE(channel.subscriber_count() == 1);
 
     const bool reclaimed = wait_until([&channel] { return channel.subscriber_count() == 0; },
                                       kBriefStreamIdleTimeout * kStreamReclaimIdleBudgets);
@@ -923,17 +1020,30 @@ TEST_CASE("a_stream_that_keeps_writing_outlives_the_budget_that_reclaims_an_aban
     REQUIRE(client.read_head().has_value());
     REQUIRE(channel.subscriber_count() == 1);
 
+    const std::string tick_frame = std::format("event: {}\ndata: {}\n\n", kTickEvent, kTickPayload);
+    std::string received;
+    size_t published = 0;
     const auto until =
         std::chrono::steady_clock::now() + kBriefStreamIdleTimeout * kStreamSurvivalIdleBudgets;
     while (std::chrono::steady_clock::now() < until) {
         channel.publish(kTickEvent, kTickPayload);
+        ++published;
         std::this_thread::sleep_for(kStreamPublishInterval);
-        static_cast<void>(client.read_some(test::kMinimumSocketTimeout));
+        received += client.read_some(test::kMinimumSocketTimeout);
     }
 
     CHECK_MESSAGE(channel.subscriber_count() == 1,
                   "a subscriber that received an event every tenth of a second was disconnected "
                   "anyway, so its writes are not refreshing the budget that reclaims it");
+
+    size_t frames_read = 0;
+    for (size_t at = received.find(tick_frame); at != std::string::npos;
+         at = received.find(tick_frame, at + tick_frame.size()))
+        ++frames_read;
+    CHECK_MESSAGE(frames_read + 1 >= published,
+                  std::format("the client read {} of {} events, so this case says nothing about a "
+                              "subscriber that is taking them",
+                              frames_read, published));
 }
 
 TEST_CASE("notifications_cannot_extend_a_stalled_stream_without_write_progress") {
@@ -1096,6 +1206,95 @@ TEST_CASE("repeated_head_requests_to_a_streaming_route_leave_no_source_attached_
                   std::format("{} sources are still held by connections that answered a HEAD",
                               outstanding.load()));
     CHECK(serves_a_plain_request(fixture->port()));
+}
+
+TEST_CASE("a stream whose head is still queued when stop arrives is closed and never attached") {
+    auto source = std::make_shared<SilentStream>();
+    Router router;
+    router.get(std::string(kStalledStreamRoute),
+               [source](const Request&) { return padded_head(Response::stream(source)); });
+
+    ServerOptions options = loopback_options();
+    options.write_timeout = kUnhurriedWriteTimeout;
+    TestServer fixture(std::move(router), std::move(options));
+    fixture.start();
+
+    TestClient client;
+    REQUIRE(client.connect(fixture.port()));
+    REQUIRE(client.send_raw(simple_request("GET", kStalledStreamRoute)));
+    std::this_thread::sleep_for(kSettleBeforeSample);
+    REQUIRE_MESSAGE(!source->attached(),
+                    "the head fitted after all, so nothing is left in flight when stop arrives");
+
+    fixture.server().stop();
+    CHECK_MESSAGE(client.read_head(kBulkReadBudget).has_value(),
+                  "the head being written when stop arrived has to reach the peer in full");
+    CHECK_MESSAGE(client.wait_for_close(kBulkReadBudget),
+                  "a draining connection has to close once its head is out");
+    fixture.server().wait();
+
+    CHECK_MESSAGE(!source->attached(), "a draining connection must not start a stream");
+    CHECK_MESSAGE(source->detached(), "the source has to be told the connection is gone");
+}
+
+TEST_CASE("control bytes in an exception message cannot forge a log line") {
+    const auto fixture =
+        started_test_server(router_throwing(std::string(kExceptionTextForgingALogLine)));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::optional<HttpResponse> response =
+        client.request(simple_request("GET", kThrowingRoute));
+    REQUIRE(response.has_value());
+    CHECK(response->status_code == kInternalServerErrorStatus);
+
+    const std::vector<std::string> lines = log_lines_mentioning(fixture->log(), kThrowingRoute);
+    REQUIRE_MESSAGE(lines.size() == 1,
+                    std::format("one exception must produce one log entry:\n{}",
+                                joined_log(fixture->log())));
+    CHECK_MESSAGE(lines.front().contains(kForgedLogLineMarker),
+                  "the printable part of the message is still useful and must survive");
+    for (const char character : lines.front()) {
+        const auto byte = static_cast<unsigned char>(character);
+        CHECK_MESSAGE((byte >= kFirstPrintableByte && byte < kAsciiDeleteByte),
+                      std::format("byte {:#04x} reached the log unescaped", byte));
+    }
+}
+
+TEST_CASE("an oversized exception message reaches the log cut to a bounded size") {
+    const auto fixture = started_test_server(
+        router_throwing(std::string(kOversizedExceptionBytes, kOversizedExceptionByte)));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::optional<HttpResponse> response =
+        client.request(simple_request("GET", kThrowingRoute));
+    REQUIRE(response.has_value());
+
+    const std::vector<std::string> lines = log_lines_mentioning(fixture->log(), kThrowingRoute);
+    REQUIRE_MESSAGE(lines.size() == 1, "the failure was not reported at all");
+    CHECK_MESSAGE(lines.front().size() <= kBoundedLogLineBytes,
+                  std::format("a {} byte exception produced a {} byte log line",
+                              kOversizedExceptionBytes, lines.front().size()));
+}
+
+TEST_CASE("a peer that keeps triggering an exception cannot flood the operator log") {
+    const auto fixture = started_test_server(router_throwing(std::string(kForgedLogLineMarker)));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    for (size_t index = 0; index < kThrowingRequestCount; ++index) {
+        const std::optional<HttpResponse> response =
+            client.request(simple_request("GET", kThrowingRoute));
+        REQUIRE(response.has_value());
+        REQUIRE(response->status_code == kInternalServerErrorStatus);
+    }
+
+    CHECK_MESSAGE(log_lines_mentioning(fixture->log(), kThrowingRoute).size() ==
+                      internal::kPeerLogBurst,
+                  std::format("{} failures must pass through the peer rate limit:\n{}",
+                              kThrowingRequestCount, joined_log(fixture->log())));
+    CHECK(fixture->log().contains(LogLevel::Warning, kSuppressionNotice));
 }
 
 } // namespace erikslund::http

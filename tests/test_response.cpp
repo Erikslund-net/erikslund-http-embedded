@@ -167,6 +167,47 @@ TEST_CASE("borrowed_omits_the_content_type_when_it_is_given_none") {
     CHECK_FALSE(has_header(response, kContentTypeField));
 }
 
+TEST_CASE("a shared body serves the rendering it was handed and not a copy of it") {
+    const auto exposition = std::make_shared<const std::string>(kMetricsBody);
+    const auto mirror = std::make_shared<const std::string>(kJsonBody);
+
+    const Response prometheus = Response::prometheus(exposition);
+    const Response json = Response::json(mirror, Status::TooManyRequests);
+
+    CHECK(prometheus.status() == Status::Ok);
+    CHECK(prometheus.body() == kMetricsBody);
+    CHECK(header_value(prometheus, kContentTypeField) == kPrometheusContentType);
+    CHECK_MESSAGE(prometheus.body().data() == exposition->data(),
+                  "a shared body must be the rendering itself, not a copy of it");
+
+    CHECK(json.status() == Status::TooManyRequests);
+    CHECK(json.body() == kJsonBody);
+    CHECK(header_value(json, kContentTypeField) == kJsonContentType);
+    CHECK(json.body().data() == mirror->data());
+}
+
+TEST_CASE("a shared body keeps its rendering alive after every other owner lets go") {
+    auto rendering = std::make_shared<const std::string>(kOwnedBody);
+    const std::weak_ptr<const std::string> observer = rendering;
+    const Response response = Response::prometheus(std::move(rendering));
+
+    CHECK_FALSE(observer.expired());
+    CHECK(response.body() == kOwnedBody);
+}
+
+TEST_CASE("copies of a response with a shared body share one rendering") {
+    const Response original = Response::json(std::make_shared<const std::string>(kJsonBody));
+    const Response copy = original;
+    CHECK(copy.body() == kJsonBody);
+    CHECK(copy.body().data() == original.body().data());
+}
+
+TEST_CASE("a null shared body is sent as an empty body under its media type") {
+    const Response response = Response::prometheus(std::shared_ptr<const std::string>{});
+    CHECK(response.body().empty());
+    CHECK(header_value(response, kContentTypeField) == kPrometheusContentType);
+}
+
 TEST_CASE("an_owned_body_survives_a_move_of_the_response") {
     Response original = Response::text(std::string(kOwnedBody));
 

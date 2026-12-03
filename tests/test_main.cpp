@@ -52,5 +52,9 @@ int main(int argc, char** argv) {
     const bool unacknowledged = report_unacknowledged_contract_violations();
     if (failures != 0)
         return failures;
-    return unacknowledged ? kContractViolationExitCode : 0;
+    if (unacknowledged)
+        return kContractViolationExitCode;
+
+    std::println("[erikslund-http-tests] completed");
+    return 0;
 }

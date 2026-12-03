@@ -23,6 +23,7 @@ struct TlsConfig {
     std::string minimum_version = "1.3";
 
     std::string client_ca_file{};
+    std::string client_crl_file{};
     bool require_client_certificate = false;
     std::string alpn_protocols = "http/1.1";
 
@@ -56,8 +57,12 @@ struct ServerConfig {
     LimitsConfig limits{};
     unsigned max_connections = kDefaultMaxConnections;
     unsigned max_connections_per_source = kDefaultMaxConnectionsPerSource;
+    unsigned source_ipv4_prefix_bits = kDefaultSourceIpv4PrefixBits;
+    unsigned source_ipv6_prefix_bits = kDefaultSourceIpv6PrefixBits;
+    size_t max_buffered_request_bytes = kDefaultMaxBufferedRequestBytes;
     unsigned max_requests_per_connection = kDefaultMaxRequestsPerConnection;
     uint32_t handshake_timeout_ms = 5'000;
+    uint32_t first_byte_timeout_ms = 2'000;
     uint32_t header_timeout_ms = 5'000;
     uint32_t body_timeout_ms = 5'000;
     uint32_t write_timeout_ms = 5'000;
@@ -83,7 +88,7 @@ enum class ConfigError : uint8_t {
 
 [[nodiscard]] std::string_view config_error_message(ConfigError error) noexcept;
 
-// Chooses YAML or JSON from the file extension and validates all values.
+// Rejects duplicate keys and trailing documents.
 [[nodiscard]] std::expected<ServerConfig, ConfigError> load_config(
     const std::filesystem::path& path);
 

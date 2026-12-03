@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,6 +22,8 @@
 #include "erikslund/http/status.hpp"
 #include "erikslund/http/status_page.hpp"
 #include "erikslund/http/text.hpp"
+#include "internal/compress.hpp"
+#include "internal/render_cache.hpp"
 
 namespace erikslund::http {
 
@@ -41,6 +44,61 @@ constexpr std::string_view kReadyHeadline = "READY";
 constexpr std::string_view kDegradedHeadline = "DEGRADED";
 
 constexpr std::string_view kUptimeRowLabel = "uptime";
+
+constexpr std::string_view kContentTypeField = "Content-Type";
+constexpr std::string_view kVaryField = "Vary";
+constexpr std::string_view kAcceptEncodingField = "Accept-Encoding";
+constexpr std::string_view kGzipCoding = "gzip";
+
+// The gzip form of the latest rendering. It follows the identity cache, never a clock of its own.
+class CompressedRendering {
+public:
+    // An empty body means this rendering does not shrink, so identity is served.
+    [[nodiscard]] std::shared_ptr<const std::string> of(
+        const std::shared_ptr<const std::string>& rendering) {
+        {
+            const std::scoped_lock lock(mutex_);
+            if (compressed_ != nullptr && source_.lock() == rendering)
+                return compressed_;
+        }
+        // Compress outside the lock; two reactors racing on one rendering only repeat the work.
+        std::string out;
+        static_cast<void>(internal::gzip_compress(*rendering, out));
+        auto compressed = std::make_shared<const std::string>(std::move(out));
+        const std::scoped_lock lock(mutex_);
+        source_ = rendering;
+        compressed_ = compressed;
+        return compressed;
+    }
+
+private:
+    std::mutex mutex_;
+    std::weak_ptr<const std::string> source_;
+    std::shared_ptr<const std::string> compressed_;
+};
+
+// Serve gzip from one shared body too: compressing per connection gives each stalled scrape a copy.
+template <class MakeResponse>
+[[nodiscard]] Response shared_rendering(const Request& request,
+                                        const std::shared_ptr<const std::string>& rendering,
+                                        CompressedRendering& compressed_rendering,
+                                        const MakeResponse& make_response) {
+    Response identity = make_response(rendering);
+    const std::string_view content_type =
+        identity.find_header(kContentTypeField).value_or(std::string_view{});
+    if (!request.wants_gzip() ||
+        !internal::response_varies_on_accept_encoding(content_type, {}, rendering->size()))
+        return identity;
+
+    std::shared_ptr<const std::string> compressed = compressed_rendering.of(rendering);
+    if (compressed->empty())
+        return identity;
+
+    Response gzip = make_response(std::move(compressed));
+    gzip.content_encoding(std::string(kGzipCoding));
+    gzip.header(std::string(kVaryField), std::string(kAcceptEncodingField));
+    return gzip;
+}
 
 constexpr std::string_view kLivePolicyBeforeScriptSource =
     "default-src 'self'; style-src 'unsafe-inline'; script-src ";
@@ -206,14 +264,33 @@ void mount_observability(Router& router, ObservabilityOptions options) {
     router.get(kHealthPath, health_handler);
     router.get(kHealthzPath, health_handler);
 
+    // Serve the cached rendering without a copy: scrapes in one cache window share a single body.
     if (options.metrics != nullptr) {
         MetricsRegistry* registry = options.metrics;
-        router.get(kMetricsPath, [registry](const Request&) {
-            return Response::prometheus(registry->prometheus());
+        const auto exposition = std::make_shared<internal::RenderCache>(options.metrics_cache_ttl);
+        const auto compressed_exposition = std::make_shared<CompressedRendering>();
+        const auto prometheus_response = [](std::shared_ptr<const std::string> body) {
+            return Response::prometheus(std::move(body));
+        };
+        router.get(kMetricsPath, [registry, exposition, compressed_exposition,
+                                  prometheus_response](const Request& request) {
+            const auto render = [registry] { return registry->prometheus(); };
+            return shared_rendering(request, exposition->get(render), *compressed_exposition,
+                                    prometheus_response);
         });
 
-        router.get(kMetricsJsonPath, [registry](const Request&) {
-            return Response::json(snapshot_to_json(registry->prefix(), registry->snapshot()));
+        const auto mirror = std::make_shared<internal::RenderCache>(options.metrics_cache_ttl);
+        const auto compressed_mirror = std::make_shared<CompressedRendering>();
+        const auto json_body_response = [](std::shared_ptr<const std::string> body) {
+            return Response::json(std::move(body));
+        };
+        router.get(kMetricsJsonPath, [registry, mirror, compressed_mirror,
+                                      json_body_response](const Request& request) {
+            const auto render = [registry] {
+                return snapshot_to_json(registry->prefix(), registry->snapshot());
+            };
+            return shared_rendering(request, mirror->get(render), *compressed_mirror,
+                                    json_body_response);
         });
     }
 

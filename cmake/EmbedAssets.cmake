@@ -1,8 +1,9 @@
-set(ERIKSLUND_HTTP_EMBED_ASSETS_MODULE "${CMAKE_CURRENT_LIST_FILE}")
-
 set(ERIKSLUND_HTTP_EMBED_BYTES_PER_LINE 1024)
 
 set(ERIKSLUND_HTTP_EMBED_ETAG_HEX_DIGITS 16)
+
+# The #embed copy loops once per byte and must fit GCC's constexpr loop limit.
+set(ERIKSLUND_HTTP_EMBED_MAX_DIRECTIVE_BYTES 262144)
 
 
 function(_erikslund_http_hex_to_literal hex out_variable)
@@ -60,13 +61,23 @@ function(_erikslund_http_write_asset_source)
         _erikslund_http_asset_etag("${absolute_path}" etag)
         _erikslund_http_escape_cxx_string("${url_path}" url_literal)
 
-        string(APPEND body "\n// ${relative_path} -- ${byte_count} bytes\n")
+        # A quote or backslash in the path has no portable spelling inside the directive.
+        set(asset_strategy "escaped byte literals")
+        if(byte_count EQUAL 0)
+            set(asset_strategy "empty")
+        elseif(EMBED_USE_EMBED AND byte_count LESS_EQUAL ERIKSLUND_HTTP_EMBED_MAX_DIRECTIVE_BYTES
+               AND NOT absolute_path MATCHES "[\"\\\\]")
+            set(asset_strategy "#embed directive")
+        endif()
+
+        string(APPEND body "\n// ${relative_path} -- ${byte_count} bytes, ${asset_strategy}\n")
         if(byte_count EQUAL 0)
             string(APPEND body "constexpr std::string_view kAssetBytes${index}{};\n")
-        elseif(EMBED_USE_EMBED)
+        elseif(asset_strategy STREQUAL "#embed directive")
             string(APPEND body
 "consteval auto embed_asset_${index}() {
     constexpr unsigned char raw[] = {
+#embed \"${absolute_path}\"
     };
     std::array<char, sizeof(raw)> characters{};
     for (std::size_t byte_index = 0; byte_index < sizeof(raw); ++byte_index)
@@ -92,12 +103,6 @@ constexpr std::string_view kAssetBytes${index}{kAssetData${index}.data(),
         math(EXPR index "${index} + 1")
     endforeach()
 
-    if(EMBED_USE_EMBED)
-        set(strategy "#embed directives")
-    else()
-        set(strategy "escaped byte literals")
-    endif()
-
     file(WRITE "${EMBED_OUTPUT_HPP}"
 "#pragma once
 // Generated from ${EMBED_DIR}; do not edit.
@@ -115,8 +120,7 @@ namespace erikslund::http::generated {
 ")
 
     file(WRITE "${EMBED_OUTPUT_CPP}"
-"// Generated from ${EMBED_DIR}; do not edit. ${index} assets, ${total_bytes} bytes via ${strategy}.
-// #embed avoids parsing one integer literal per byte; consteval converts its unsigned bytes once.
+"// Generated from ${EMBED_DIR}; do not edit. ${index} assets, ${total_bytes} bytes.
 
 #include \"${EMBED_VARIABLE}.hpp\"
 
@@ -164,6 +168,7 @@ function(_erikslund_http_detect_embed out_variable)
 #  error the probe resource was not found
 #endif
 static constexpr unsigned char kProbe[] = {
+#embed \"${probe_resource}\"
 };
 static_assert(sizeof(kProbe) == 9);
 int main() { return 0; }
@@ -252,6 +257,8 @@ function(erikslund_http_embed_assets)
         set(use_embed 0)
     endif()
 
+    set(generator_module "${CMAKE_CURRENT_FUNCTION_LIST_FILE}")
+
     list(LENGTH relative_paths asset_count)
     add_custom_command(
         OUTPUT "${generated_cpp}" "${generated_hpp}"
@@ -264,8 +271,8 @@ function(erikslund_http_embed_assets)
                 "-DEMBED_USE_EMBED=${use_embed}"
                 "-DEMBED_OUTPUT_CPP=${generated_cpp}"
                 "-DEMBED_OUTPUT_HPP=${generated_hpp}"
-                -P "${ERIKSLUND_HTTP_EMBED_ASSETS_MODULE}"
-        DEPENDS ${absolute_paths} "${manifest}" "${ERIKSLUND_HTTP_EMBED_ASSETS_MODULE}"
+                -P "${generator_module}"
+        DEPENDS ${absolute_paths} "${manifest}" "${generator_module}"
         COMMENT "erikslund-http: embedding ${asset_count} assets from ${asset_directory}"
         VERBATIM)
 

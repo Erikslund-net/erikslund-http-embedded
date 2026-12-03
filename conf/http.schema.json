@@ -10,6 +10,9 @@
       "body_timeout_ms": {
          "$ref": "#/$defs/uint32_t"
       },
+      "first_byte_timeout_ms": {
+         "$ref": "#/$defs/uint32_t"
+      },
       "handshake_timeout_ms": {
          "$ref": "#/$defs/uint32_t"
       },
@@ -66,6 +69,9 @@
                      "client_ca_file": {
                         "type": "string"
                      },
+                     "client_crl_file": {
+                        "type": "string"
+                     },
                      "early_data": {
                         "type": "boolean"
                      },
@@ -103,6 +109,9 @@
             "additionalProperties": false
          }
       },
+      "max_buffered_request_bytes": {
+         "$ref": "#/$defs/uint64_t"
+      },
       "max_connections": {
          "$ref": "#/$defs/uint32_t"
       },
@@ -120,6 +129,12 @@
       },
       "server_header": {
          "type": "string"
+      },
+      "source_ipv4_prefix_bits": {
+         "$ref": "#/$defs/uint32_t"
+      },
+      "source_ipv6_prefix_bits": {
+         "$ref": "#/$defs/uint32_t"
       },
       "stream_idle_timeout_ms": {
          "$ref": "#/$defs/uint32_t"

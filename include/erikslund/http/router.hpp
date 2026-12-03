@@ -17,11 +17,19 @@
 
 namespace erikslund::http {
 
+enum class AssetCaching : uint8_t {
+    Revalidate,
+    // Immutable for a year. URLs must change with content; HTML still revalidates.
+    FingerprintedUrls,
+};
+
 // Handlers may own move-only state and must be callable through a const Router.
 using Handler = std::move_only_function<Response(const Request&) const>;
 
 // A response short-circuits; nullopt continues. Runs in registration order before routing.
 using Middleware = std::move_only_function<std::optional<Response>(const Request&) const>;
+
+using DispatchFailureObserver = std::function_ref<void(std::string_view) noexcept>;
 
 namespace router_detail {
 
@@ -127,7 +135,8 @@ public:
     Router& options(std::string_view pattern, Handler handler);
 
     // Assets must outlive the Router. Explicitly refused encodings produce 406.
-    Router& mount(std::string_view prefix, const AssetBundle& bundle);
+    Router& mount(std::string_view prefix, const AssetBundle& bundle,
+                  AssetCaching caching = AssetCaching::Revalidate);
 
     Router& use(Middleware middleware);
 
@@ -138,9 +147,10 @@ public:
     template <class Producer>
     Router& json_get(std::string_view pattern, Producer producer);
 
-    // Resolves middleware, exact routes, dynamic routes, mounts, then fallback. Method mismatches
-    // return 405 with Allow.
+    // Tries middleware, exact routes, dynamic routes, mounts, then fallback.
+    // Method mismatches return 405 with Allow; handler exceptions become 500.
     [[nodiscard]] Response dispatch(Request& request) const;
+    [[nodiscard]] Response dispatch(Request& request, DispatchFailureObserver observer) const;
 
     // Returns every registered pattern, sorted.
     [[nodiscard]] std::vector<std::string> paths() const;
@@ -163,6 +173,7 @@ private:
     struct Mount {
         std::string prefix;
         AssetBundle bundle;
+        AssetCaching caching = AssetCaching::Revalidate;
     };
 
     std::vector<Route> routes_;

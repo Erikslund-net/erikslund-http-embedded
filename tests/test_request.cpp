@@ -16,6 +16,7 @@
 #include "erikslund/http/peer_address.hpp"
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/status.hpp"
+#include "internal/request_budget.hpp"
 #include "internal/request_parser.hpp"
 
 using namespace erikslund::http;
@@ -46,7 +47,8 @@ constexpr std::array<std::string_view, kMaxPathParameters> kPathParameterNames{
     return parse_request(bytes, kDefaultLimits);
 }
 
-[[nodiscard]] const char* outcome_name(const std::expected<ParsedRequest, ParseError>& result) {
+[[nodiscard]] std::string_view outcome_name(
+    const std::expected<ParsedRequest, ParseError>& result) {
     if (result.has_value())
         return "<parsed>";
     switch (result.error()) {
@@ -88,7 +90,7 @@ constexpr std::array<std::string_view, kMaxPathParameters> kPathParameterNames{
 }
 
 struct ConnectionCase {
-    const char* description;
+    std::string_view description;
     std::string_view version;
     std::string_view fields;
     bool expected_keep_alive;
@@ -112,7 +114,7 @@ constexpr ConnectionCase kConnectionCases[] = {
 };
 
 struct EncodingCase {
-    const char* description;
+    std::string_view description;
     std::string_view fields;
     bool expected_gzip;
 };
@@ -205,6 +207,18 @@ TEST_CASE("an_incremental_parser_keeps_one_validated_head_across_buffer_growth")
     CHECK(*completed->request.query_param("note") == "a/b");
 }
 
+TEST_CASE("a parser waiting for a body says exactly how many bytes are still missing") {
+    internal::RequestParser parser;
+    std::string bytes(kPostHeaderBlock);
+    bytes += kPostBody.substr(0, 3);
+
+    REQUIRE_FALSE(parser.parse(bytes, kDefaultLimits).has_value());
+    REQUIRE(parser.waiting_for_body());
+
+    CHECK(parser.body_bytes_missing(bytes.size()) == kPostBody.size() - 3);
+    CHECK(parser.body_bytes_missing(kPostHeaderBlock.size()) == kPostBody.size());
+}
+
 TEST_CASE("reports_a_body_offset_that_points_at_the_first_body_byte_of_the_callers_buffer") {
     std::string request(kPostHeaderBlock);
     request += kPostBody;
@@ -238,7 +252,7 @@ TEST_CASE("consumes_exactly_one_request_so_a_pipelined_second_request_starts_at_
 TEST_CASE("returns_incomplete_at_every_truncation_point_of_a_valid_get") {
     size_t wrong_outcome_count = 0;
     size_t first_wrong_length = 0;
-    const char* first_wrong_outcome = "";
+    std::string_view first_wrong_outcome;
     for (size_t length = 0; length < kMinimalGet.size(); ++length) {
         const auto result = parse_with_default_limits(kMinimalGet.substr(0, length));
         if (!result.has_value() && result.error() == ParseError::NeedsMoreData)
@@ -260,7 +274,7 @@ TEST_CASE("returns_incomplete_at_every_truncation_point_of_a_valid_post_with_a_b
 
     size_t wrong_outcome_count = 0;
     size_t first_wrong_length = 0;
-    const char* first_wrong_outcome = "";
+    std::string_view first_wrong_outcome;
     for (size_t length = 0; length < whole.size(); ++length) {
         const auto result = parse_with_default_limits(whole.substr(0, length));
         if (!result.has_value() && result.error() == ParseError::NeedsMoreData)
@@ -281,7 +295,7 @@ TEST_CASE("returns_incomplete_at_every_truncation_point_of_a_valid_absolute_form
                                            "Accept-Encoding: gzip\r\n\r\n";
     size_t wrong_outcome_count = 0;
     size_t first_wrong_length = 0;
-    const char* first_wrong_outcome = "";
+    std::string_view first_wrong_outcome;
     for (size_t length = 0; length < kAbsolute.size(); ++length) {
         const auto result = parse_with_default_limits(kAbsolute.substr(0, length));
         if (!result.has_value() && result.error() == ParseError::NeedsMoreData)
@@ -606,6 +620,34 @@ TEST_CASE("a_moved_request_keeps_its_decoded_views_and_leaves_the_source_empty")
     CHECK_FALSE(result->request.keep_alive());
 }
 
+TEST_CASE("move_construction_and_move_assignment_both_keep_the_transport_context") {
+    auto result = parse_with_default_limits(kMinimalGet);
+    REQUIRE_MESSAGE(result.has_value(), "unexpected ", outcome_name(result));
+    Request& parsed = result->request;
+
+    PeerAddress peer;
+    peer.is_v4 = true;
+    peer.port = kExamplePeerPort;
+    parsed.set_peer(peer);
+    parsed.set_secure(true);
+    parsed.set_client_certificate_subject("CN=operator");
+
+    Request constructed(std::move(parsed));
+    CHECK(constructed.peer().port == kExamplePeerPort);
+    CHECK_MESSAGE(constructed.is_secure(), "move construction forgot the connection was TLS");
+    REQUIRE_MESSAGE(constructed.client_certificate_subject().has_value(),
+                    "move construction forgot the client certificate");
+    CHECK(*constructed.client_certificate_subject() == "CN=operator");
+
+    Request assigned;
+    assigned = std::move(constructed);
+    CHECK(assigned.peer().port == kExamplePeerPort);
+    CHECK_MESSAGE(assigned.is_secure(), "move assignment forgot the connection was TLS");
+    REQUIRE_MESSAGE(assigned.client_certificate_subject().has_value(),
+                    "move assignment forgot the client certificate");
+    CHECK(*assigned.client_certificate_subject() == "CN=operator");
+}
+
 TEST_CASE("reset_returns_a_request_to_the_state_it_had_after_construction") {
     const std::string request = "GET /a/b?x=1 HTTP/1.1\r\nHost: pool.example\r\n\r\n";
     auto result = parse_with_default_limits(request);
@@ -703,4 +745,33 @@ TEST_CASE("maps_every_terminal_parse_error_to_the_status_the_connection_answers_
     CHECK(status_for(ParseError::MalformedHeader) == Status::BadRequest);
     CHECK(status_for(ParseError::BadPercentEncoding) == Status::BadRequest);
     CHECK(status_for(ParseError::NeedsMoreData) == Status::BadRequest);
+}
+
+TEST_CASE("the_shortest_head_the_request_budget_allows_for_parses_and_no_byte_of_it_can_go") {
+    constexpr size_t kAnnouncedBodyBytes = 100'000;
+    constexpr char kBodyByte = 'x';
+
+    const std::string head = std::string(internal::kShortestRequestLine) +
+                             std::string(internal::kBareContentLengthPrefix) +
+                             std::to_string(kAnnouncedBodyBytes) +
+                             std::string(internal::kLastFieldAndHeadTerminator);
+    REQUIRE(head.size() == internal::shortest_head_announcing(kAnnouncedBodyBytes));
+    const std::string body(kAnnouncedBodyBytes, kBodyByte);
+
+    const std::string request = head + body;
+    const auto parsed = parse_with_default_limits(request);
+    REQUIRE_MESSAGE(parsed.has_value(), "unexpected ", outcome_name(parsed));
+    CHECK(parsed->body_offset == head.size());
+    CHECK(parsed->request.body().size() == kAnnouncedBodyBytes);
+
+    for (size_t index = 0; index < head.size(); ++index) {
+        CAPTURE(index);
+        std::string shorter_head = head;
+        shorter_head.erase(index, 1);
+        const std::string shorter_request = shorter_head + body;
+        const auto reparsed = parse_with_default_limits(shorter_request);
+        const bool carries_the_same_body =
+            reparsed.has_value() && reparsed->request.body().size() == kAnnouncedBodyBytes;
+        CHECK_FALSE(carries_the_same_body);
+    }
 }

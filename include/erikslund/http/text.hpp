@@ -84,6 +84,8 @@ void html_escape_into(std::string& out, std::string_view input);
 
 [[nodiscard]] std::string prometheus_label_escape(std::string_view input);
 
+void replace_invalid_utf8(std::string& text);
+
 // Decodes percent escapes and '+'; rejects malformed escapes and NUL.
 [[nodiscard]] std::optional<std::string> url_decode(std::string_view input);
 

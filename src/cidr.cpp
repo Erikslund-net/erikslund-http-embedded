@@ -62,6 +62,13 @@ struct ParsedAddress {
            bytes[kMappedMarkerLastIndex] == kMappedMarkerByte;
 }
 
+[[nodiscard]] bool has_ipv4_bits_set(const std::array<uint8_t, kIpv6ByteCount>& bytes) noexcept {
+    for (size_t index = kIpv4OffsetInMapped; index < bytes.size(); ++index)
+        if (bytes[index] != 0)
+            return true;
+    return false;
+}
+
 [[nodiscard]] bool is_ipv6_loopback(const std::array<uint8_t, kIpv6ByteCount>& bytes) noexcept {
     for (size_t index = 0; index + 1 < bytes.size(); ++index)
         if (bytes[index] != 0)
@@ -127,6 +134,17 @@ void clear_host_bits(std::array<uint8_t, kIpv6ByteCount>& bytes,
         bytes[index] = 0;
 }
 
+[[nodiscard]] bool prefix_covers_ipv4_mapped_block(
+    std::array<uint8_t, kIpv6ByteCount> written_address, unsigned int prefix_bits) noexcept {
+    std::array<uint8_t, kIpv6ByteCount> mapped_block{};
+    mapped_block[kMappedMarkerFirstIndex] = kMappedMarkerByte;
+    mapped_block[kMappedMarkerLastIndex] = kMappedMarkerByte;
+
+    clear_host_bits(written_address, prefix_bits);
+    clear_host_bits(mapped_block, prefix_bits);
+    return written_address == mapped_block;
+}
+
 [[nodiscard]] std::expected<CidrAllowList::Rule, CidrError> parse_entry(std::string_view entry) {
     if (entry.empty())
         return std::unexpected(CidrError::MalformedEntry);
@@ -153,6 +171,14 @@ void clear_host_bits(std::array<uint8_t, kIpv6ByteCount>& bytes,
         prefix_bits = *parsed_prefix;
     }
     ERIKSLUND_HTTP_ASSERT(prefix_bits <= kIpv6PrefixBitCount);
+
+    if (prefix_bits < kMappedPrefixOffsetBits &&
+        prefix_covers_ipv4_mapped_block(address->bytes, prefix_bits))
+        return std::unexpected(CidrError::PrefixAdmitsEveryIpv4Peer);
+
+    if (!address->from_dotted_quad && prefix_bits == kMappedPrefixOffsetBits &&
+        is_ipv4_mapped(address->bytes) && has_ipv4_bits_set(address->bytes))
+        return std::unexpected(CidrError::PrefixAdmitsEveryIpv4Peer);
 
     CidrAllowList::Rule rule{};
     rule.network = address->bytes;
@@ -199,6 +225,23 @@ void clear_host_bits(std::array<uint8_t, kIpv6ByteCount>& bytes,
 }
 
 } // namespace
+
+std::string_view cidr_error_message(CidrError error) noexcept {
+    switch (error) {
+    case CidrError::MalformedEntry:
+        return "expected ADDRESS or ADDRESS/PREFIX with exactly one '/'";
+    case CidrError::BadPrefixLength:
+        return "the prefix length must be 0..32 for IPv4 or 0..128 for IPv6";
+    case CidrError::BadAddress:
+        return "the address part parses as neither IPv4 nor IPv6";
+    case CidrError::PrefixAdmitsEveryIpv4Peer:
+        return "the IPv6 rule would admit every IPv4 peer: its prefix is shorter than /96 and "
+               "covers ::ffff:0:0/96, or it is /96 inside that block with IPv4 bits written, which "
+               "are all host bits there; write an IPv4 network in dotted-quad form such as "
+               "10.0.0.0/8, or leave the list empty to allow every peer";
+    }
+    return "the entry could not be parsed";
+}
 
 std::expected<CidrAllowList, CidrError> CidrAllowList::parse(std::span<const std::string> entries) {
     CidrAllowList list;

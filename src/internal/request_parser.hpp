@@ -18,6 +18,12 @@ public:
 
     [[nodiscard]] bool waiting_for_body() const noexcept { return head_complete_; }
 
+    // Requires waiting_for_body().
+    [[nodiscard]] size_t body_bytes_missing(size_t buffered) const noexcept {
+        const size_t body_received = buffered > body_offset_ ? buffered - body_offset_ : 0;
+        return body_received < body_bytes_ ? body_bytes_ - body_received : 0;
+    }
+
     void reset() noexcept;
 
 private:
@@ -45,6 +51,11 @@ private:
     std::inplace_vector<HeaderOffsets, kMaxParsedHeaders> header_offsets_;
     size_t body_offset_ = 0;
     size_t body_bytes_ = 0;
+
+    // Offsets are relative to the request start, not the buffer.
+    size_t request_line_search_from_ = 0;
+    size_t terminator_search_from_ = 0;
+
     bool head_complete_ = false;
 };
 

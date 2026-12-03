@@ -1,6 +1,7 @@
 #include "erikslund/http/router.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -21,6 +22,7 @@
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/status.hpp"
+#include "erikslund/http/text.hpp"
 #include "internal/conditional_request.hpp"
 
 
@@ -42,8 +44,39 @@ constexpr std::string_view kVaryField = "Vary";
 constexpr Method kGetAndHead = Method::Get | Method::Head;
 
 constexpr int64_t kAssetMaxAgeSeconds = 31'536'000;
+constexpr std::string_view kRevalidateCacheControl = "no-cache";
 
-[[nodiscard]] std::string immutable_cache_control() {
+constexpr size_t kMaxReportedExceptionBytes = 256;
+constexpr std::string_view kExceptionTruncationMarker = "...";
+constexpr std::string_view kUnformattableFailureReport = "a request callback threw an exception";
+
+constexpr unsigned char kFirstPrintableAscii = 0x20;
+constexpr unsigned char kAsciiDelete = 0x7F;
+constexpr char kUnprintableByteReplacement = '?';
+
+struct FailureSource {
+    std::string_view kind;
+    std::string_view name;
+};
+
+constexpr FailureSource kMiddlewareFailureSource{"router", "middleware"};
+constexpr FailureSource kFallbackFailureSource{"router", "fallback"};
+
+constexpr std::string_view kHtmlMediaType = "text/html";
+constexpr std::string_view kXhtmlMediaType = "application/xhtml+xml";
+
+[[nodiscard]] bool names_html_document(std::string_view content_type) noexcept {
+    const auto has_media_type = [content_type](std::string_view media_type) {
+        return equals_ignore_case(content_type.substr(0, media_type.size()), media_type);
+    };
+    return has_media_type(kHtmlMediaType) || has_media_type(kXhtmlMediaType);
+}
+
+[[nodiscard]] std::string asset_cache_control(const Asset& asset, AssetCaching caching) {
+    const bool is_html_document = names_html_document(asset.content_type) ||
+                                  names_html_document(content_type_for_extension(asset.path));
+    if (caching != AssetCaching::FingerprintedUrls || is_html_document)
+        return std::string(kRevalidateCacheControl);
     return std::format("public, max-age={}, immutable", kAssetMaxAgeSeconds);
 }
 
@@ -85,21 +118,66 @@ constexpr int64_t kAssetMaxAgeSeconds = 31'536'000;
     return Response::text(std::string(kBadRequestBody), Status::BadRequest);
 }
 
-[[nodiscard]] Response invoke_handler(const Handler& handler, const Request& request) {
+[[nodiscard]] constexpr char printable_or_replacement(char character) noexcept {
+    const auto byte = static_cast<unsigned char>(character);
+    return byte >= kFirstPrintableAscii && byte < kAsciiDelete ? character
+                                                               : kUnprintableByteReplacement;
+}
+
+void report_exception(DispatchFailureObserver observer, const FailureSource& source,
+                      const std::exception& error) noexcept {
+    const char* const raw_text = error.what();
+    const std::string_view text = raw_text != nullptr ? raw_text : "";
+    const size_t kept_bytes = std::min(text.size(), kMaxReportedExceptionBytes);
+
+    std::array<char, kMaxReportedExceptionBytes> printable{};
+    std::ranges::transform(text.substr(0, kept_bytes), printable.begin(),
+                           printable_or_replacement);
+
     try {
-        return handler(request);
+        observer(std::format("{} {} threw: {}{}", source.kind, source.name,
+                             std::string_view(printable.data(), kept_bytes),
+                             kept_bytes < text.size() ? kExceptionTruncationMarker
+                                                      : std::string_view{}));
     } catch (...) {
-        return internal_error_response();
+        observer(kUnformattableFailureReport);
     }
 }
 
+void report_unknown_exception(DispatchFailureObserver observer,
+                              const FailureSource& source) noexcept {
+    try {
+        observer(std::format("{} {} threw an exception that is not a std::exception", source.kind,
+                             source.name));
+    } catch (...) {
+        observer(kUnformattableFailureReport);
+    }
+}
+
+[[nodiscard]] Response invoke_handler(const Handler& handler, const Request& request,
+                                      const FailureSource& source,
+                                      DispatchFailureObserver observer) {
+    try {
+        return handler(request);
+    } catch (const std::exception& error) {
+        report_exception(observer, source, error);
+    } catch (...) {
+        report_unknown_exception(observer, source);
+    }
+    return internal_error_response();
+}
+
 [[nodiscard]] std::optional<Response> invoke_middleware(const Middleware& middleware,
-                                                        const Request& request) {
+                                                        const Request& request,
+                                                        DispatchFailureObserver observer) {
     try {
         return middleware(request);
+    } catch (const std::exception& error) {
+        report_exception(observer, kMiddlewareFailureSource, error);
     } catch (...) {
-        return internal_error_response();
+        report_unknown_exception(observer, kMiddlewareFailureSource);
     }
+    return internal_error_response();
 }
 
 [[nodiscard]] const std::vector<uint32_t>* find_exact(
@@ -115,7 +193,8 @@ constexpr int64_t kAssetMaxAgeSeconds = 31'536'000;
     return &index.values()[position];
 }
 
-[[nodiscard]] Response asset_response(const Asset& asset, const Request& request) {
+[[nodiscard]] Response asset_response(const Asset& asset, const Request& request,
+                                      AssetCaching caching) {
     const bool is_precompressed = !asset.content_encoding.empty();
     if (is_precompressed && request.header(kAcceptEncodingField).has_value() &&
         !request.wants_gzip())
@@ -126,7 +205,7 @@ constexpr int64_t kAssetMaxAgeSeconds = 31'536'000;
         internal::if_none_match_matches(*if_none_match, asset.etag)) {
         Response not_modified = Response::empty(Status::NotModified);
         not_modified.etag(std::string(asset.etag));
-        not_modified.header(std::string(kCacheControlField), immutable_cache_control());
+        not_modified.header(std::string(kCacheControlField), asset_cache_control(asset, caching));
         if (is_precompressed)
             not_modified.header(std::string(kVaryField), std::string(kAcceptEncodingField));
         return not_modified;
@@ -139,7 +218,7 @@ constexpr int64_t kAssetMaxAgeSeconds = 31'536'000;
         response.content_encoding(std::string(asset.content_encoding));
     if (is_precompressed)
         response.header(std::string(kVaryField), std::string(kAcceptEncodingField));
-    response.header(std::string(kCacheControlField), immutable_cache_control());
+    response.header(std::string(kCacheControlField), asset_cache_control(asset, caching));
     return response;
 }
 
@@ -285,7 +364,7 @@ Router& Router::options(std::string_view pattern, Handler handler) {
     return route(Method::Options, pattern, std::move(handler));
 }
 
-Router& Router::mount(std::string_view prefix, const AssetBundle& bundle) {
+Router& Router::mount(std::string_view prefix, const AssetBundle& bundle, AssetCaching caching) {
     if (prefix.empty() || prefix.front() != '/')
         throw ServerError(std::format("mount prefix \"{}\" must start with '/'", prefix));
     if (prefix.contains('*') || prefix.contains('{') || prefix.contains('}'))
@@ -302,6 +381,7 @@ Router& Router::mount(std::string_view prefix, const AssetBundle& bundle) {
     if (!asset_mount.prefix.ends_with('/'))
         asset_mount.prefix += '/';
     asset_mount.bundle = bundle;
+    asset_mount.caching = caching;
     mounts_.push_back(std::move(asset_mount));
     return *this;
 }
@@ -323,13 +403,17 @@ Router& Router::fallback(Handler handler) {
 }
 
 Response Router::dispatch(Request& request) const {
+    return dispatch(request, [](std::string_view) noexcept {});
+}
+
+Response Router::dispatch(Request& request, DispatchFailureObserver observer) const {
     if (request.method() == Method::None)
         return bad_request_response();
 
     request.clear_path_parameters();
 
     for (const Middleware& middleware : middleware_) {
-        std::optional<Response> short_circuit = invoke_middleware(middleware, request);
+        std::optional<Response> short_circuit = invoke_middleware(middleware, request, observer);
         if (short_circuit.has_value())
             return std::move(*short_circuit);
     }
@@ -365,10 +449,11 @@ Response Router::dispatch(Request& request) const {
         return remaining.empty() ? std::optional{captures} : std::nullopt;
     };
 
-    const auto invoke_route = [&request](const Route& route, const Captures& captures) {
+    const auto invoke_route = [&request, observer](const Route& route, const Captures& captures) {
         for (const HeaderView& capture : captures)
             request.bind_path_parameter(capture.name, capture.value);
-        return invoke_handler(route.handler, request);
+        return invoke_handler(route.handler, request, FailureSource{"route", route.pattern},
+                              observer);
     };
 
     if (const std::vector<uint32_t>* exact = find_exact(exact_index_, path)) {
@@ -403,13 +488,13 @@ Response Router::dispatch(Request& request) const {
             allowed |= kGetAndHead;
             continue;
         }
-        return asset_response(*asset, request);
+        return asset_response(*asset, request, asset_mount.caching);
     }
 
     if (allowed != Method::None)
         return method_not_allowed_response(allowed);
     if (fallback_)
-        return invoke_handler(fallback_, request);
+        return invoke_handler(fallback_, request, kFallbackFailureSource, observer);
     return not_found_response();
 }
 

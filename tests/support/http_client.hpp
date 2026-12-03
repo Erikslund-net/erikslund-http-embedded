@@ -98,28 +98,14 @@ public:
 
     [[nodiscard]] bool connect(uint16_t port,
                                std::chrono::milliseconds timeout = kDefaultConnectTimeout) {
-        close();
-        fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd_ < 0)
-            return false;
+        return connect_ipv4(port, nullptr, timeout);
+    }
 
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_port = htons(port);
-        if (::inet_pton(AF_INET, kLoopbackIpv4, &address.sin_addr) != 1) {
-            close();
-            return false;
-        }
-        const auto address_length = static_cast<socklen_t>(sizeof(address));
-        if (!finish_connect(reinterpret_cast<const sockaddr*>(&address), address_length, timeout)) {
-            close();
-            return false;
-        }
+    void limit_receive_buffer(int bytes) noexcept { receive_buffer_bytes_ = bytes; }
 
-        const int enable = 1;
-        static_cast<void>(::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable)));
-        apply_default_timeouts();
-        return true;
+    [[nodiscard]] bool connect_from(const char* source_address, uint16_t port,
+                                    std::chrono::milliseconds timeout = kDefaultConnectTimeout) {
+        return connect_ipv4(port, source_address, timeout);
     }
 
     [[nodiscard]] bool connect_unix(std::string_view path,
@@ -147,8 +133,11 @@ public:
 #if ERIKSLUND_HTTP_TLS
     [[nodiscard]] bool connect_tls(uint16_t port, const TlsClientOptions& tls_options = {},
                                    std::chrono::milliseconds timeout = kDefaultConnectTimeout) {
-        if (!connect(port, timeout))
-            return false;
+        return connect(port, timeout) && start_tls(tls_options, timeout);
+    }
+
+    [[nodiscard]] bool start_tls(const TlsClientOptions& tls_options = {},
+                                 std::chrono::milliseconds timeout = kDefaultConnectTimeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         const bool connected = tls_.connect(
             fd_, tls_options, deadline,
@@ -172,7 +161,25 @@ public:
     [[nodiscard]] std::string_view tls_error() const noexcept { return tls_.error(); }
 
     [[nodiscard]] bool is_tls() const noexcept { return tls_.is_active(); }
+
+    [[nodiscard]] bool tls_session_was_resumed() const noexcept {
+        return tls_.session_was_resumed();
+    }
+
+    [[nodiscard]] SSL_SESSION* acquire_tls_session() const noexcept {
+        return tls_.acquire_session();
+    }
+
+    [[nodiscard]] const TlsTestClient& tls() const noexcept { return tls_; }
 #endif
+
+    [[nodiscard]] uint16_t local_port() const noexcept {
+        sockaddr_in local{};
+        socklen_t length = sizeof(local);
+        if (fd_ < 0 || ::getsockname(fd_, reinterpret_cast<sockaddr*>(&local), &length) != 0)
+            return 0;
+        return ntohs(local.sin_port);
+    }
 
     [[nodiscard]] bool is_open() const noexcept { return fd_ >= 0; }
 
@@ -289,6 +296,46 @@ public:
 private:
     enum class ReadOutcome : uint8_t { Data, WouldBlock, Closed, Failed };
 
+    [[nodiscard]] bool connect_ipv4(uint16_t port, const char* source_address,
+                                    std::chrono::milliseconds timeout) {
+        close();
+        fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd_ < 0)
+            return false;
+
+        if (receive_buffer_bytes_ > 0)
+            static_cast<void>(::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &receive_buffer_bytes_,
+                                           sizeof(receive_buffer_bytes_)));
+
+        if (source_address != nullptr) {
+            sockaddr_in source{};
+            source.sin_family = AF_INET;
+            if (::inet_pton(AF_INET, source_address, &source.sin_addr) != 1 ||
+                ::bind(fd_, reinterpret_cast<const sockaddr*>(&source), sizeof(source)) != 0) {
+                close();
+                return false;
+            }
+        }
+
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port);
+        if (::inet_pton(AF_INET, kLoopbackIpv4, &address.sin_addr) != 1) {
+            close();
+            return false;
+        }
+        const auto address_length = static_cast<socklen_t>(sizeof(address));
+        if (!finish_connect(reinterpret_cast<const sockaddr*>(&address), address_length, timeout)) {
+            close();
+            return false;
+        }
+
+        const int enable = 1;
+        static_cast<void>(::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable)));
+        apply_default_timeouts();
+        return true;
+    }
+
     void apply_default_timeouts() noexcept {
         const auto deadline = std::chrono::steady_clock::now() + kDefaultResponseTimeout;
         static_cast<void>(apply_deadline(SO_RCVTIMEO, deadline));
@@ -299,11 +346,12 @@ private:
                                       std::chrono::steady_clock::time_point deadline) noexcept {
         if (fd_ < 0)
             return false;
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        if (remaining <= std::chrono::milliseconds::zero())
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::steady_clock::duration::zero())
             return false;
-        remaining = std::max(remaining, kMinimumSocketTimeout);
+        // A zero socket timeout waits forever.
+        const auto remaining =
+            std::max(std::chrono::ceil<std::chrono::milliseconds>(left), kMinimumSocketTimeout);
 
         timeval budget{};
         budget.tv_sec = static_cast<time_t>(remaining.count() / kMillisecondsPerSecond);
@@ -351,7 +399,8 @@ private:
                 return ReadOutcome::Data;
             case TlsReadOutcome::WouldBlock:
                 return ReadOutcome::WouldBlock;
-            case TlsReadOutcome::Closed:
+            case TlsReadOutcome::CleanClose:
+            case TlsReadOutcome::Truncated:
                 return ReadOutcome::Closed;
             }
         }
@@ -475,6 +524,7 @@ private:
     int fd_ = -1;
     std::string inbox_;
     bool eof_ = false;
+    int receive_buffer_bytes_ = 0;
 
 #if ERIKSLUND_HTTP_TLS
     TlsTestClient tls_;

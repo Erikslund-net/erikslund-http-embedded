@@ -14,6 +14,7 @@ readonly HEALTH_TIMEOUT_SECONDS=120
 readonly POLL_INTERVAL_SECONDS=1
 
 readonly HEALTHCHECKED_SERVICES=(status-server status-allowlisted status-restricted)
+readonly UNINTERRUPTED_STATE="running exit=0 restarts=0"
 
 mkdir -p "$RUN_LOG_DIRECTORY"
 exec > >(tee "${RUN_LOG_DIRECTORY}/run.log") 2>&1
@@ -81,6 +82,22 @@ wait_for_stack() {
     tester prometheus-ready
 }
 
+# Check before restarting: compose restart clears evidence of an earlier crash.
+assert_status_servers_stayed_up() {
+    local service container state
+    for service in "${HEALTHCHECKED_SERVICES[@]}"; do
+        container=$(compose ps --all --quiet "$service" 2>/dev/null | head -n 1)
+        state=$(docker inspect --format \
+            '{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' \
+            "$container" 2>/dev/null) || state="no such container"
+        if [ "$state" != "$UNINTERRUPTED_STATE" ]; then
+            printf 'FAIL: %s did not stay up (%s)\n' "$service" "$state" >&2
+            return 1
+        fi
+        printf 'ok: %s has stayed up (%s)\n' "$service" "$state"
+    done
+}
+
 bring_the_stack_up() {
     step "toolchain image"
     docker build --tag "$TOOLCHAIN_IMAGE" "$TOOLCHAIN_CONTEXT"
@@ -129,6 +146,8 @@ run_checklist() {
     tester health-ok
 
     step "RECOVERY: restarting the service container"
+    assert_status_servers_stayed_up
+
     local uptime_before_restart
     uptime_before_restart=$(tester uptime-seconds | tr -d '\r')
     printf 'the running process reports %ss of uptime\n' "$uptime_before_restart"
@@ -169,6 +188,9 @@ main() {
     else
         run_checklist
     fi
+
+    step "every status server survived the run"
+    assert_status_servers_stayed_up
 
     printf '\n==> E2E PASSED\n'
 }

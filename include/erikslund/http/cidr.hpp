@@ -5,6 +5,7 @@
 #include <expected>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "erikslund/http/peer_address.hpp"
@@ -15,7 +16,10 @@ enum class CidrError : uint8_t {
     MalformedEntry,
     BadPrefixLength,
     BadAddress,
+    PrefixAdmitsEveryIpv4Peer,
 };
+
+[[nodiscard]] std::string_view cidr_error_message(CidrError error) noexcept;
 
 // IPv4 rules also match IPv4-mapped IPv6 peers.
 class CidrAllowList {
@@ -30,7 +34,7 @@ public:
 
     CidrAllowList() = default;
 
-    // Fails instead of applying a partial allow list.
+    // IPv6 rules covering the mapped IPv4 block must be ::ffff:0:0/96.
     [[nodiscard]] static std::expected<CidrAllowList, CidrError> parse(
         std::span<const std::string> entries);
 

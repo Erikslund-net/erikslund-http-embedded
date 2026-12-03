@@ -130,6 +130,22 @@ Response Response::prometheus(std::string body) {
     return response;
 }
 
+Response Response::json(std::shared_ptr<const std::string> body, Status status) {
+    Response response;
+    response.status_ = status;
+    response.body_.emplace<std::shared_ptr<const std::string>>(std::move(body));
+    response.set_header(std::string(kContentTypeField), std::string(kJsonContentType));
+    return response;
+}
+
+Response Response::prometheus(std::shared_ptr<const std::string> body) {
+    Response response;
+    response.status_ = Status::Ok;
+    response.body_.emplace<std::shared_ptr<const std::string>>(std::move(body));
+    response.set_header(std::string(kContentTypeField), std::string(kPrometheusContentType));
+    return response;
+}
+
 Response Response::borrowed(std::string_view body, std::string_view content_type, Status status) {
     Response response;
     response.status_ = status;
@@ -177,6 +193,9 @@ std::string_view Response::body() const noexcept {
         return *owned;
     if (const std::string_view* borrowed_bytes = std::get_if<std::string_view>(&body_))
         return *borrowed_bytes;
+    const auto* shared = std::get_if<std::shared_ptr<const std::string>>(&body_);
+    if (shared != nullptr && *shared != nullptr)
+        return **shared;
     return {};
 }
 
