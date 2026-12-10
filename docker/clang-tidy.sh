@@ -5,7 +5,8 @@ set -euo pipefail
 : "${CONFIG_FILE:=/src/.clang-tidy}"
 : "${LINT_DB_DIR:=/build/lint-db}"
 : "${JOBS:=$(nproc)}"
-# Clang 19 cannot build an AST while GCC 16-only flags are present.
+: "${CLANG_TIDY:=clang-tidy-23}"
+# Clang cannot build an AST while GCC 16-only flags are present.
 DEFAULT_STRIP_FLAGS="-fcontracts -fcontract-evaluation-semantic= -freflection"
 DEFAULT_STRIP_FLAGS="$DEFAULT_STRIP_FLAGS -fhardened -Wno-maybe-uninitialized"
 : "${STRIP_FLAGS:=$DEFAULT_STRIP_FLAGS}"
@@ -83,17 +84,17 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-echo "==> clang-tidy on ${#files[@]} translation units"
+echo "==> $("$CLANG_TIDY" --version | grep -m1 -i version) on ${#files[@]} translation units"
 
 OUT=/tmp/tidy.d
 rm -rf "$OUT"
 mkdir -p "$OUT"
-export LINT_DB_DIR CONFIG_FILE OUT
+export LINT_DB_DIR CONFIG_FILE OUT CLANG_TIDY
 # Separate per-file output keeps parallel diagnostics readable.
 printf '%s\0' "${files[@]}" | xargs -0 -P "$JOBS" -I{} sh -c '
     prefix="$OUT/$(echo "$1" | tr / _)"
     status=0
-    clang-tidy -p "$LINT_DB_DIR" --config-file="$CONFIG_FILE" --quiet \
+    "$CLANG_TIDY" -p "$LINT_DB_DIR" --config-file="$CONFIG_FILE" --quiet \
         --export-fixes="$prefix.yaml" "$1" >"$prefix.log" 2>&1 || status=$?
     printf "%s\t%s\n" "$status" "$1" >"$prefix.status"
 ' _ {}

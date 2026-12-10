@@ -1,4 +1,4 @@
-
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 ARG TOOLCHAIN_IMAGE=erikslund-http-build
 
 FROM ${TOOLCHAIN_IMAGE} AS builder
@@ -13,7 +13,7 @@ RUN cmake -S /src -B /build \
         -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
     && cmake --build /build -j"$(nproc)" --target status_server
 
-FROM debian:trixie-slim@sha256:3a39a0592364683e6bab97937b72cad5a8fa6dcbbee90edb3bb48c7f8e94f258 AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
@@ -42,7 +42,7 @@ HEALTHCHECK --interval=2s --timeout=2s --start-period=2s --retries=15 \
 
 ENTRYPOINT ["/usr/local/bin/status-server"]
 
-FROM debian:trixie-slim@sha256:3a39a0592364683e6bab97937b72cad5a8fa6dcbbee90edb3bb48c7f8e94f258 AS tester
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tester
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \

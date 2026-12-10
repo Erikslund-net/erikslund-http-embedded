@@ -1,14 +1,18 @@
 # Supplemental bug analysis; GCC remains authoritative.
 # The runner removes unsupported GCC 16 flags and excludes reflection's <meta> translation units.
-# Disable checks that only flag adjacent same-type parameters or enum-size micro-tuning.
+# Disable checks that only flag adjacent same-type parameters or enum-size micro-tuning,
+# the one against #pragma once, which the code standard requires, and signed-bitwise:
+# POSIX and OpenSSL flags are int by API, and unsigned char operands promote to int.
 Checks: >
   -*,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
+  -bugprone-signed-bitwise,
   performance-*,
   -performance-enum-size,
   clang-analyzer-*,
-  portability-*
+  portability-*,
+  -portability-avoid-pragma-once
 # The runner separates analyzer findings from clang frontend diagnostics.
 WarningsAsErrors: ''
 # Restrict header diagnostics to project code.

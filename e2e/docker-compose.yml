@@ -74,7 +74,7 @@ services:
 
   prometheus:
     <<: *hardening
-    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
     restart: unless-stopped
     depends_on:
       status-server:
@@ -82,7 +82,6 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
-      - --storage.tsdb.retention.time=1h
       - --web.listen-address=0.0.0.0:9090
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro

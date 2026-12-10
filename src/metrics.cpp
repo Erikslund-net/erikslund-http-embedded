@@ -312,8 +312,7 @@ void MetricsRegistry::install_latest_producer(ProducerSlot& slot) {
 void MetricsRegistry::build_info(std::string version) {
     Labels labels;
     labels.emplace_back(std::string(kBuildInfoLabelName), std::move(version));
-    Gauge& info =
-        gauge(std::string(kBuildInfoName), std::string(kBuildInfoHelp), std::move(labels));
+    Gauge& info = gauge(kBuildInfoName, std::string(kBuildInfoHelp), std::move(labels));
     info.set(kBuildInfoValue);
 }
 
@@ -321,8 +320,8 @@ void MetricsRegistry::library_build_info(std::string library, std::string versio
     Labels labels;
     labels.emplace_back(std::string(kLibraryBuildInfoLabelName), std::move(library));
     labels.emplace_back(std::string(kBuildInfoLabelName), std::move(version));
-    Gauge& info = gauge(std::string(kLibraryBuildInfoName), std::string(kLibraryBuildInfoHelp),
-                        std::move(labels));
+    Gauge& info =
+        gauge(kLibraryBuildInfoName, std::string(kLibraryBuildInfoHelp), std::move(labels));
     info.set(kBuildInfoValue);
 }
 

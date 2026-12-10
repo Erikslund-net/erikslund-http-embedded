@@ -347,7 +347,7 @@ private:
 
 class SseChannel::State {
 public:
-    explicit State(SseOptions options) : options_(options) {}
+    explicit State(const SseOptions& options) : options_(options) {}
 
     [[nodiscard]] Response subscribe(const Request& request) {
         if (request.method() == Method::Head) {
@@ -415,7 +415,7 @@ private:
     using Subscribers = std::vector<std::shared_ptr<SseSubscriber>>;
 
     struct Victim {
-        Subscribers::iterator subscriber;
+        Subscribers::iterator subscriber{};
         size_t source_holds = 0;
     };
 

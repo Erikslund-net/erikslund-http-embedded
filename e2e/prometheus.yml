@@ -4,6 +4,12 @@ global:
   scrape_timeout: 1s
   evaluation_interval: 2s
 
+# Keeps an hour; the e2e stack lives for minutes.
+storage:
+  tsdb:
+    retention:
+      time: 1h
+
 scrape_configs:
   - job_name: status-server
     metrics_path: /metrics

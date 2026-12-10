@@ -128,12 +128,12 @@ constexpr unsigned char kAsciiDelete = 0x7F;
 
 struct NamedTimeout {
     std::string_view key;
-    uint32_t milliseconds;
+    uint32_t milliseconds = 0;
 };
 
 struct NamedByteLimit {
     std::string_view key;
-    size_t bytes;
+    size_t bytes = 0;
 };
 
 [[nodiscard]] std::optional<std::string> first_problem_with(const ServerConfig& config) {

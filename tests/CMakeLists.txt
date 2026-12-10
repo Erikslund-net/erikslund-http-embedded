@@ -62,6 +62,11 @@ if(ERIKSLUND_HTTP_TLS_01)
     erikslund_http_add_test_certificates(erikslund_http_tests)
 endif()
 
+# Two test files include <zlib.h>, which the library's PRIVATE link does not pass on.
+if(ERIKSLUND_HTTP_ZLIB_01)
+    target_link_libraries(erikslund_http_tests PRIVATE ZLIB::ZLIB)
+endif()
+
 target_link_options(erikslund_http_tests PRIVATE -rdynamic)
 
 function(erikslund_http_add_test_run name filter)
