@@ -18,7 +18,7 @@ substitute worth the abstraction layer that would hide it.
 | GCC | 16, for C++26 contracts and reflection | 16.2.0 |
 | CMake | 3.31 or later | 3.31 |
 | Glaze | 9.1.0, fetched when not installed | 9.1.0 |
-| OpenSSL (TLS) | 3.5 LTS or later; use the newest release | 4.1.0 and the 3.5 LTS |
+| OpenSSL (TLS) | 3.5 LTS or later; use the newest release | 4.1.1 and the 3.5 LTS |
 
 - **OpenSSL older than 3.5 is refused.** `ERIKSLUND_HTTP_TLS=ON` stops the configure; `AUTO`
   builds without TLS and says why in the summary.

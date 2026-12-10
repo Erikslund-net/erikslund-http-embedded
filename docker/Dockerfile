@@ -31,8 +31,8 @@ RUN mkdir /tmp/glaze \
 
 # Build the newest OpenSSL release from source; Debian ships only the 3.5 LTS line.
 # -fPIC lets a consumer link the static libraries into a PIE executable.
-ADD --checksum=sha256:50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd \
-    https://github.com/openssl/openssl/releases/download/openssl-4.1.0/openssl-4.1.0.tar.gz \
+ADD --checksum=sha256:cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62 \
+    https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz \
     /tmp/openssl.tar.gz
 RUN mkdir /tmp/openssl \
     && tar -xzf /tmp/openssl.tar.gz --strip-components=1 -C /tmp/openssl \
