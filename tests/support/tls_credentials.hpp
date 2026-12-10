@@ -42,6 +42,10 @@ inline constexpr long kX509Version3 = 2;
 // 80 bits of security, which the default OpenSSL security level refuses to serve in a chain.
 inline constexpr int kWeakRsaKeyBits = 1'024;
 
+// Below CNSA 2.0's 3072-bit floor, yet accepted by OpenSSL's default security level.
+inline constexpr int kShortRsaKeyBits = 2'048;
+inline constexpr int kCnsaRsaKeyBits = 3'072;
+
 inline constexpr std::string_view kPemPassphrase = "a passphrase no daemon could supply";
 
 template <auto Release>
@@ -70,7 +74,23 @@ struct PemCredentials {
 
 enum class CertificateRole : uint8_t { Server, Client, Authority };
 
-enum class CertificateKey : uint8_t { EllipticCurve, WeakRsa };
+// P384 meets CNSA 2.0 and is the default; the policy tests use the rest.
+enum class CertificateKey : uint8_t {
+    P384,
+    P521,
+    Rsa3072,
+    RsaPss3072,
+    MlDsa87,
+    P256,
+    ShortRsa,
+    WeakRsa,
+    Ed25519,
+    Ed448,
+    MlDsa44,
+    MlDsa65,
+};
+
+enum class SignatureDigest : uint8_t { Sha384, Sha256 };
 
 struct CertificateProfile {
     std::string_view common_name;
@@ -81,8 +101,69 @@ struct CertificateProfile {
 
     long not_before_offset_seconds = -kHourInSeconds;
     long not_after_offset_seconds = kYearInSeconds;
-    CertificateKey key = CertificateKey::EllipticCurve;
+    CertificateKey key = CertificateKey::P384;
+
+    // Ignored when the signing key is EdDSA or ML-DSA, which hash internally.
+    SignatureDigest digest = SignatureDigest::Sha384;
 };
+
+// EVP_PKEY_Q_keygen takes a size only for plain RSA, so RSA-PSS needs the long way round.
+[[nodiscard]] inline EvpPkeyHandle generate_rsa_pss_key(int bits) {
+    using EvpPkeyContextHandle =
+        std::unique_ptr<EVP_PKEY_CTX, OpenSslRelease<EVP_PKEY_CTX_free>>;
+    const EvpPkeyContextHandle context(EVP_PKEY_CTX_new_from_name(nullptr, "RSA-PSS", nullptr));
+    EVP_PKEY* key = nullptr;
+    if (!context || EVP_PKEY_keygen_init(context.get()) != 1 ||
+        EVP_PKEY_CTX_set_rsa_keygen_bits(context.get(), bits) != 1 ||
+        EVP_PKEY_generate(context.get(), &key) != 1)
+        return nullptr;
+    return EvpPkeyHandle(key);
+}
+
+[[nodiscard]] inline EvpPkeyHandle generate_key(CertificateKey kind) {
+    switch (kind) {
+    case CertificateKey::P384:
+        return EvpPkeyHandle(EVP_EC_gen("P-384"));
+    case CertificateKey::P521:
+        return EvpPkeyHandle(EVP_EC_gen("P-521"));
+    case CertificateKey::Rsa3072:
+        return EvpPkeyHandle(EVP_RSA_gen(kCnsaRsaKeyBits));
+    case CertificateKey::RsaPss3072:
+        return generate_rsa_pss_key(kCnsaRsaKeyBits);
+    case CertificateKey::MlDsa87:
+        return EvpPkeyHandle(EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-87"));
+    case CertificateKey::P256:
+        return EvpPkeyHandle(EVP_EC_gen("P-256"));
+    case CertificateKey::ShortRsa:
+        return EvpPkeyHandle(EVP_RSA_gen(kShortRsaKeyBits));
+    case CertificateKey::WeakRsa:
+        return EvpPkeyHandle(EVP_RSA_gen(kWeakRsaKeyBits));
+    case CertificateKey::Ed25519:
+        return EvpPkeyHandle(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"));
+    case CertificateKey::Ed448:
+        return EvpPkeyHandle(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED448"));
+    case CertificateKey::MlDsa44:
+        return EvpPkeyHandle(EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-44"));
+    case CertificateKey::MlDsa65:
+        return EvpPkeyHandle(EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-65"));
+    }
+    return nullptr;
+}
+
+// EdDSA and ML-DSA sign the whole message, so X509_sign must be given no digest.
+[[nodiscard]] inline bool signs_without_digest(const EVP_PKEY* key) {
+    for (const char* const algorithm : {"ED25519", "ED448", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"})
+        if (EVP_PKEY_is_a(key, algorithm) == 1)
+            return true;
+    return false;
+}
+
+[[nodiscard]] inline const EVP_MD* signature_digest_for(const EVP_PKEY* signer,
+                                                        SignatureDigest digest) {
+    if (signs_without_digest(signer))
+        return nullptr;
+    return digest == SignatureDigest::Sha256 ? EVP_sha256() : EVP_sha384();
+}
 
 [[nodiscard]] inline X509Handle read_certificate(std::string_view pem) {
     const BioHandle source(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
@@ -122,8 +203,7 @@ template <class Writer>
 [[nodiscard]] inline PemCredentials issue_certificate(const CertificateProfile& profile) {
     static std::atomic<long> next_serial{1};
 
-    const EvpPkeyHandle key(profile.key == CertificateKey::WeakRsa ? EVP_RSA_gen(kWeakRsaKeyBits)
-                                                                   : EVP_EC_gen("P-256"));
+    const EvpPkeyHandle key = generate_key(profile.key);
     const X509Handle certificate(X509_new());
     if (!key || !certificate)
         return {};
@@ -163,7 +243,8 @@ template <class Writer>
         !add_certificate_extension(certificate.get(), NID_ext_key_usage, "clientAuth"))
         return {};
 
-    if (X509_sign(certificate.get(), issuer_key ? issuer_key.get() : key.get(), EVP_sha256()) == 0)
+    EVP_PKEY* const signer = issuer_key ? issuer_key.get() : key.get();
+    if (X509_sign(certificate.get(), signer, signature_digest_for(signer, profile.digest)) == 0)
         return {};
 
     PemCredentials issued;
@@ -210,10 +291,7 @@ public:
                  std::format("erikslund-http-test-listener-{}-{}-{}.pem", label, ::getpid(),
                              sequence.fetch_add(1)))
                     .string();
-        std::ofstream out(path_, std::ios::binary | std::ios::trunc);
-        out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-        out.close();
-        if (!out)
+        if (!replace(contents))
             path_.clear();
     }
 
@@ -229,6 +307,14 @@ public:
 
     [[nodiscard]] const std::string& path() const noexcept { return path_; }
     [[nodiscard]] bool valid() const noexcept { return !path_.empty(); }
+
+    // Rewrites the file in place, as an operator renewing material before reload_tls() would.
+    [[nodiscard]] bool replace(std::string_view contents) const {
+        std::ofstream out(path_, std::ios::binary | std::ios::trunc);
+        out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        out.close();
+        return static_cast<bool>(out);
+    }
 
 private:
     std::string path_;

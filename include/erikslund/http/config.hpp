@@ -19,7 +19,7 @@ struct TlsConfig {
     std::string certificate_chain_file{};
     std::string private_key_file{};
 
-    // "1.3" or "1.2"; a string keeps serialized configuration readable.
+    // Only "1.3": CNSA 2.0 allows no older TLS. A string keeps serialized configuration readable.
     std::string minimum_version = "1.3";
 
     std::string client_ca_file{};
@@ -27,7 +27,7 @@ struct TlsConfig {
     bool require_client_certificate = false;
     std::string alpn_protocols = "http/1.1";
 
-    // Empty uses the library default.
+    // Empty uses the library default; anything else may name only ML-KEM-768 or ML-KEM-1024 groups.
     std::string group_list{};
 
     bool session_tickets = true;

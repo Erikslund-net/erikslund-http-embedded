@@ -17,18 +17,21 @@ listeners:
     # Unix sockets use one shared EPOLLEXCLUSIVE listener instead of SO_REUSEPORT.
     unix_socket_path: ""
 
+    # CNSA 2.0: TLS 1.3, AES-256, SHA-384 and ML-KEM-1024, or ML-KEM-768 for clients that lack it.
+    # Clients without ML-KEM (OpenSSL before 3.5, Go before 1.24) cannot connect.
     tls:
       # Enabling TLS without OpenSSL support is an error.
       enabled: false
 
       # PEM certificate chain (leaf first) and private key; required when enabled.
+      # Each key is ML-DSA-87, ECDSA P-384 or P-521, or RSA of 3072+ bits, signed with SHA-384+.
       certificate_chain_file: ""
       private_key_file: ""
 
-      # Accepted values: "1.3" and "1.2".
+      # Only "1.3": CNSA 2.0 allows no older TLS.
       minimum_version: "1.3"
 
-      # PEM CAs for client verification. Put CRLs in client_crl_file.
+      # PEM CAs that verify clients, under the server chain's rules. Put CRLs in client_crl_file.
       # Open connections end after their current response on reload, or on chain or CRL expiry.
       client_ca_file: ""
 
@@ -42,8 +45,8 @@ listeners:
       # Only http/1.1 is supported; other protocols are rejected during loading.
       alpn_protocols: "http/1.1"
 
-      # Empty prefers X25519MLKEM768, then X25519 and P-256.
-      # An OpenSSL built without ML-KEM skips the hybrid and logs a warning.
+      # Empty uses SecP384r1MLKEM1024:MLKEM1024/X25519MLKEM768, ML-KEM-1024 first.
+      # Only ML-KEM-768 and ML-KEM-1024 groups may be named; there is no classical fallback.
       group_list: ""
 
       # Keys rotate on reload or restart. Client-chain and CRL expiry also end resumption.

@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <doctest/doctest.h>
@@ -232,7 +233,7 @@ constexpr std::array kYamlShapesWithoutRepeatedKeys{
     std::string_view{"server_header: !!str 1\n"},
     std::string_view{"server_header: >-\n  folded\n  text\nreuse_port: false\n"},
     std::string_view{"server_header: multi\n  line\nreuse_port: false\n"},
-    std::string_view{"listeners:\n  - tls:\n      group_list: X25519MLKEM768:X25519\n"},
+    std::string_view{"listeners:\n  - tls:\n      group_list: MLKEM1024:X25519MLKEM768\n"},
     std::string_view{"reuse_port: yes\nlisten_backlog: 0x80\n"},
     std::string_view{"limits: {\n  # bytes\n  max_body_bytes: 1\n}\n"},
     std::string_view{"limits: { # bytes\n  max_body_bytes: 1\n}\n"},
@@ -360,7 +361,7 @@ constexpr std::string_view kEquivalentYaml = R"YAML(listeners:
       enabled: false
       certificate_chain_file: ""
       private_key_file: ""
-      minimum_version: "1.2"
+      minimum_version: "1.3"
       client_ca_file: ""
       client_crl_file: "/etc/erikslund/tls/clients.crl"
       require_client_certificate: false
@@ -406,7 +407,7 @@ constexpr std::string_view kEquivalentJson = R"JSON({
         "enabled": false,
         "certificate_chain_file": "",
         "private_key_file": "",
-        "minimum_version": "1.2",
+        "minimum_version": "1.3",
         "client_ca_file": "",
         "client_crl_file": "/etc/erikslund/tls/clients.crl",
         "require_client_certificate": false,
@@ -765,13 +766,6 @@ TEST_CASE("to_options maps the minimum version string onto the tls enumerator") 
     const ServerOptions modern_options = to_options(thirteen);
     REQUIRE(modern_options.listeners.at(0).tls.minimum_version == TlsVersion::Tls13);
 
-    ServerConfig twelve;
-    ListenerConfig legacy;
-    legacy.tls.minimum_version = "1.2";
-    twelve.listeners.push_back(legacy);
-    const ServerOptions legacy_options = to_options(twelve);
-    REQUIRE(legacy_options.listeners.at(0).tls.minimum_version == TlsVersion::Tls12);
-
     ServerConfig nonsense;
     ListenerConfig mistyped;
     mistyped.tls.minimum_version = "1.4";
@@ -779,6 +773,106 @@ TEST_CASE("to_options maps the minimum version string onto the tls enumerator") 
     const std::string reason = rejection_reason(nonsense);
     REQUIRE_FALSE(reason.empty());
     CHECK(reason.find("minimum_version") != std::string::npos);
+}
+
+TEST_CASE("to_options refuses tls 1.2 as a minimum version and names tls 1.3 as the only one") {
+    for (const std::string_view older : {"1.2", "1.1", "1.0"}) {
+        CAPTURE(older);
+        ServerConfig config;
+        ListenerConfig legacy;
+        legacy.tls.minimum_version = std::string(older);
+        config.listeners.push_back(legacy);
+
+        const std::string reason = rejection_reason(config);
+        CHECK_MESSAGE(reason.contains("minimum_version"), reason);
+        CHECK_MESSAGE(reason.contains("TLS 1.3"),
+                      "an operator who asked for an older floor has to learn the one that exists: ",
+                      reason);
+    }
+}
+
+TEST_CASE("load_config refuses a file that still asks for a tls 1.2 floor") {
+    const TemporaryDirectory directory;
+    const auto loaded = load_config(directory.write(
+        "legacy.yml", "listeners:\n  - tls:\n      minimum_version: \"1.2\"\n"));
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error() == ConfigError::InvalidValue);
+}
+
+TEST_CASE("to_options refuses a group list naming a classical or ml-kem-512 group") {
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 10> kRefused{{
+        {"X25519", "X25519"},
+        {"P-384", "P-384"},
+        {"secp521r1", "secp521r1"},
+        {"MLKEM512", "MLKEM512"},
+        {"X25519MLKEM768:X25519", "X25519"},
+        {"SecP384r1MLKEM1024/P-256", "P-256"},
+        {"?*x448:MLKEM1024", "x448"},
+        {"DEFAULT", "DEFAULT"},
+        {"MLKEM1024:-X25519", "-X25519"},
+        {"ffdhe3072", "ffdhe3072"},
+    }};
+
+    for (const auto& [list, refused_group] : kRefused) {
+        CAPTURE(list);
+        ServerConfig config;
+        ListenerConfig listener;
+        listener.tls.group_list = std::string(list);
+        config.listeners.push_back(listener);
+
+        const std::string reason = rejection_reason(config);
+        CHECK_MESSAGE(reason.contains("group_list"), reason);
+        CHECK_MESSAGE(reason.contains(std::format("\"{}\"", refused_group)), reason);
+    }
+}
+
+// '?' hides a name OpenSSL lacks, so allowing one would start a listener that refuses everyone.
+TEST_CASE("to_options refuses x448mlkem1024, which no supported openssl negotiates") {
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kRefused{{
+        {"X448MLKEM1024", "X448MLKEM1024"},
+        {"?X448MLKEM1024", "X448MLKEM1024"},
+        {"MLKEM1024:?x448mlkem1024", "x448mlkem1024"},
+    }};
+
+    for (const auto& [list, refused_group] : kRefused) {
+        CAPTURE(list);
+        ServerConfig config;
+        ListenerConfig listener;
+        listener.tls.group_list = std::string(list);
+        config.listeners.push_back(listener);
+
+        const std::string reason = rejection_reason(config);
+        CHECK_MESSAGE(reason.contains("group_list"), reason);
+        CHECK_MESSAGE(reason.contains(std::format("\"{}\"", refused_group)), reason);
+    }
+}
+
+TEST_CASE("to_options refuses a group list that names no group at all") {
+    for (const std::string_view list : {" ", "::", "*", "?/"}) {
+        CAPTURE(list);
+        ServerConfig config;
+        ListenerConfig listener;
+        listener.tls.group_list = std::string(list);
+        config.listeners.push_back(listener);
+
+        const std::string reason = rejection_reason(config);
+        CHECK_MESSAGE(reason.contains("group_list"), reason);
+    }
+}
+
+TEST_CASE("to_options accepts a group list naming only ml-kem-768 and ml-kem-1024 groups") {
+    for (const std::string_view list : {"SecP384r1MLKEM1024:MLKEM1024:X25519MLKEM768",
+                                        "SecP384r1MLKEM1024:MLKEM1024/X25519MLKEM768",
+                                        "*MLKEM1024", "?MLKEM768:SecP256r1MLKEM768",
+                                        "mlkem768", "MLKEM1024 : MLKEM768"}) {
+        CAPTURE(list);
+        ServerConfig config;
+        ListenerConfig listener;
+        listener.tls.group_list = std::string(list);
+        config.listeners.push_back(listener);
+
+        CHECK(rejection_reason(config).empty());
+    }
 }
 
 TEST_CASE("to_options refuses an alpn protocol this server cannot speak") {
@@ -808,7 +902,7 @@ TEST_CASE("a yaml config and the equivalent json config produce identical server
     REQUIRE(options.listeners.size() == 1);
     CHECK(options.listeners[0].bind_address == "127.0.0.1");
     CHECK(options.listeners[0].port == 8'080);
-    CHECK(options.listeners[0].tls.minimum_version == TlsVersion::Tls12);
+    CHECK(options.listeners[0].tls.minimum_version == TlsVersion::Tls13);
     CHECK(options.listeners[0].tls.group_list == "X25519MLKEM768");
     CHECK(options.listeners[0].tls.client_crl_file == "/etc/erikslund/tls/clients.crl");
     CHECK_FALSE(options.listeners[0].tls.session_tickets);

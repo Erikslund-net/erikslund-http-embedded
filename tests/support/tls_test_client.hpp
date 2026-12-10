@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,8 +39,59 @@ struct TlsClientOptions {
 
     std::string group_list{};
 
+    // TLS 1.3 suites in OpenSSL's colon-separated syntax; empty keeps OpenSSL's defaults.
+    std::string cipher_suites{};
+
+    // What the client accepts from the server, and what it signs its own certificate with.
+    std::string signature_algorithms{};
+    std::string client_signature_algorithms{};
+
+    // Offers psk_ke beside psk_dhe_ke, inviting the server to resume without a key exchange.
+    bool offers_resumption_without_key_exchange = false;
+
     std::string early_data{};
 };
+
+// TLS 1.3 key_share extension type, RFC 8446 section 4.2.
+inline constexpr unsigned kKeyShareExtensionType = 0x0033;
+
+// ServerHello layout up to its extensions, RFC 8446 section 4.1.3.
+inline constexpr size_t kHandshakeHeaderBytes = 4;
+inline constexpr size_t kLegacyVersionBytes = 2;
+inline constexpr size_t kServerRandomBytes = 32;
+inline constexpr size_t kSessionIdLengthBytes = 1;
+inline constexpr size_t kCipherSuiteBytes = 2;
+inline constexpr size_t kCompressionMethodBytes = 1;
+inline constexpr size_t kExtensionsLengthBytes = 2;
+inline constexpr size_t kExtensionTypeBytes = 2;
+inline constexpr size_t kExtensionLengthBytes = 2;
+inline constexpr unsigned kBitsPerByte = 8;
+
+[[nodiscard]] constexpr size_t read_big_endian_u16(const unsigned char* bytes) noexcept {
+    return (static_cast<size_t>(bytes[0]) << kBitsPerByte) | bytes[1];
+}
+
+// Whether a ServerHello message carries key_share; nullopt when it is too short to tell.
+[[nodiscard]] inline std::optional<bool> server_hello_has_key_share(
+    std::span<const unsigned char> message) noexcept {
+    size_t offset = kHandshakeHeaderBytes + kLegacyVersionBytes + kServerRandomBytes;
+    if (offset + kSessionIdLengthBytes > message.size())
+        return std::nullopt;
+    offset += kSessionIdLengthBytes + message[offset] + kCipherSuiteBytes + kCompressionMethodBytes;
+    if (offset + kExtensionsLengthBytes > message.size())
+        return std::nullopt;
+    const size_t end = offset + kExtensionsLengthBytes + read_big_endian_u16(&message[offset]);
+    if (end > message.size())
+        return std::nullopt;
+    offset += kExtensionsLengthBytes;
+    while (offset + kExtensionTypeBytes + kExtensionLengthBytes <= end) {
+        if (read_big_endian_u16(&message[offset]) == kKeyShareExtensionType)
+            return true;
+        offset += kExtensionTypeBytes + kExtensionLengthBytes +
+                  read_big_endian_u16(&message[offset + kExtensionTypeBytes]);
+    }
+    return false;
+}
 
 // A stream that ends without close_notify may have lost its tail, however complete it looks.
 enum class TlsReadOutcome : uint8_t { Data, WouldBlock, CleanClose, Truncated };
@@ -53,7 +106,8 @@ public:
         : context_(std::exchange(other.context_, nullptr)),
           ssl_(std::exchange(other.ssl_, nullptr)), alpn_(std::move(other.alpn_)),
           error_(std::move(other.error_)),
-          stream_end_(std::exchange(other.stream_end_, TlsReadOutcome::Data)) {}
+          stream_end_(std::exchange(other.stream_end_, TlsReadOutcome::Data)),
+          server_hello_key_share_(std::exchange(other.server_hello_key_share_, std::nullopt)) {}
     TlsTestClient& operator=(TlsTestClient&& other) noexcept {
         if (this != &other) {
             close();
@@ -62,6 +116,7 @@ public:
             alpn_ = std::move(other.alpn_);
             error_ = std::move(other.error_);
             stream_end_ = std::exchange(other.stream_end_, TlsReadOutcome::Data);
+            server_hello_key_share_ = std::exchange(other.server_hello_key_share_, std::nullopt);
         }
         return *this;
     }
@@ -96,9 +151,25 @@ public:
         if (!options.group_list.empty() &&
             SSL_CTX_set1_groups_list(context_, options.group_list.c_str()) != 1)
             return fail("SSL_CTX_set1_groups_list");
+        if (!options.cipher_suites.empty() &&
+            SSL_CTX_set_ciphersuites(context_, options.cipher_suites.c_str()) != 1)
+            return fail("SSL_CTX_set_ciphersuites");
+        if (!options.signature_algorithms.empty() &&
+            SSL_CTX_set1_sigalgs_list(context_, options.signature_algorithms.c_str()) != 1)
+            return fail("SSL_CTX_set1_sigalgs_list");
+        if (!options.client_signature_algorithms.empty() &&
+            SSL_CTX_set1_client_sigalgs_list(context_,
+                                             options.client_signature_algorithms.c_str()) != 1)
+            return fail("SSL_CTX_set1_client_sigalgs_list");
+        if (options.offers_resumption_without_key_exchange)
+            SSL_CTX_set_options(context_, SSL_OP_ALLOW_NO_DHE_KEX);
         ssl_ = SSL_new(context_);
         if (ssl_ == nullptr)
             return fail("SSL_new");
+        server_hello_key_share_.reset();
+        SSL_set_msg_callback(ssl_, &record_server_hello);
+        SSL_set_msg_callback_arg(ssl_, this);
+        const ServerHelloWatch watch{ssl_};
         if (options.session_to_resume != nullptr &&
             SSL_set_session(ssl_, options.session_to_resume) != 1)
             return fail("SSL_set_session");
@@ -209,6 +280,16 @@ public:
         return name != nullptr ? std::string(name) : std::string{};
     }
 
+    [[nodiscard]] std::string negotiated_cipher() const {
+        const SSL_CIPHER* const cipher = ssl_ != nullptr ? SSL_get_current_cipher(ssl_) : nullptr;
+        return cipher != nullptr ? std::string(SSL_CIPHER_get_name(cipher)) : std::string{};
+    }
+
+    // Whether the last ServerHello carried key_share: a resumption without one ran no key exchange.
+    [[nodiscard]] std::optional<bool> server_hello_had_key_share() const noexcept {
+        return server_hello_key_share_;
+    }
+
     [[nodiscard]] int early_data_status() const noexcept {
         return ssl_ != nullptr ? SSL_get_early_data_status(ssl_) : SSL_EARLY_DATA_NOT_SENT;
     }
@@ -237,6 +318,23 @@ public:
     }
 
 private:
+    // Unhooks the ServerHello watch as connect() returns: the hook holds this object's address.
+    struct ServerHelloWatch {
+        SSL* ssl;
+        ~ServerHelloWatch() { SSL_set_msg_callback(ssl, nullptr); }
+    };
+
+    static void record_server_hello(int write_p, [[maybe_unused]] int version, int content_type,
+                                    const void* buffer, size_t length, [[maybe_unused]] SSL* ssl,
+                                    void* argument) {
+        const auto* const message = static_cast<const unsigned char*>(buffer);
+        if (write_p != 0 || content_type != SSL3_RT_HANDSHAKE || length == 0 ||
+            message[0] != SSL3_MT_SERVER_HELLO)
+            return;
+        static_cast<TlsTestClient*>(argument)->server_hello_key_share_ =
+            server_hello_has_key_share(std::span(message, length));
+    }
+
     template <class ApplyDeadline>
     [[nodiscard]] bool write_early_data(std::string_view data,
                                         std::chrono::steady_clock::time_point deadline,
@@ -296,6 +394,7 @@ private:
     std::string error_;
 
     TlsReadOutcome stream_end_ = TlsReadOutcome::Data;
+    std::optional<bool> server_hello_key_share_;
 };
 
 } // namespace erikslund::http::test

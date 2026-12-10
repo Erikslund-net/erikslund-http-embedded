@@ -1,5 +1,6 @@
 #include "internal/tls_context.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -17,8 +18,10 @@
 #if ERIKSLUND_HTTP_TLS
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
+#include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/objects.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -52,8 +55,23 @@ inline constexpr size_t kMaxEncodedTicketDeadlineBytes = 32;
 inline constexpr int kUnreadableTimeComparison = -2;
 
 // Level 2 refuses 1024-bit RSA and SHA-1 signatures. It is OpenSSL's default, but openssl.cnf can
-// lower it.
+// lower it. The CNSA 2.0 certificate checks add to this floor and never replace it.
 inline constexpr int kMinimumSecurityLevel = 2;
+
+// CNSA 2.0 certificate keys: ML-DSA-87, ECDSA on P-384 or P-521, or RSA of at least 3072 bits.
+inline constexpr int kMinimumRsaKeyBits = 3'072;
+inline constexpr std::array kCnsaCurves{NID_secp384r1, NID_secp521r1};
+
+// CNSA 2.0 certificate signatures: SHA-384 or stronger, or ML-DSA-87, which hashes internally.
+inline constexpr std::array kCnsaSignatureDigests{NID_sha384, NID_sha512, NID_sha3_384,
+                                                  NID_sha3_512};
+
+inline constexpr std::string_view kCnsaKeyRule =
+    "CNSA 2.0 needs an ML-DSA-87, ECDSA P-384 or P-521, or 3072-bit or larger RSA key";
+inline constexpr std::string_view kCnsaSignatureRule =
+    "CNSA 2.0 needs a signature made with SHA-384 or stronger, or with ML-DSA-87";
+
+inline constexpr size_t kCurveNameBytes = 64;
 
 // Bind resumed sessions to the client-certificate policy that originally verified them.
 inline constexpr std::string_view kAnonymousSessionContext = "erikslund-http/anon";
@@ -180,18 +198,35 @@ int select_alpn_protocol([[maybe_unused]] SSL* ssl, const unsigned char** out,
     return SSL_TLSEXT_ERR_OK;
 }
 
-void apply_protocol_floor(SSL_CTX* context, const TlsOptions& options) {
-    const int floor_version =
-        options.minimum_version == TlsVersion::Tls12 ? TLS1_2_VERSION : TLS1_3_VERSION;
-    if (SSL_CTX_set_min_proto_version(context, floor_version) != 1)
-        throw ServerError(std::format("TLS: cannot set the minimum protocol version to {:#06x}: {}",
-                                      floor_version, drain_openssl_errors()));
+// TLS 1.3 only, whatever TlsOptions::minimum_version or openssl.cnf says: CNSA 2.0 allows no older.
+void apply_protocol_floor(SSL_CTX* context) {
+    if (SSL_CTX_set_min_proto_version(context, TLS1_3_VERSION) != 1)
+        throw ServerError(std::format("TLS: cannot set the minimum protocol version to TLS 1.3: {}",
+                                      drain_openssl_errors()));
+}
+
+void apply_cipher_suites(SSL_CTX* context) {
+    if (SSL_CTX_set_ciphersuites(context, kCipherSuites) != 1)
+        throw ServerError(std::format("TLS: this OpenSSL refused the cipher suite {}: {}",
+                                      kCipherSuites, drain_openssl_errors()));
+}
+
+// Covers the server's own CertificateVerify and the schemes a CertificateRequest offers clients.
+void apply_signature_algorithms(SSL_CTX* context) {
+    if (SSL_CTX_set1_sigalgs_list(context, kSignatureAlgorithms) != 1 ||
+        SSL_CTX_set1_client_sigalgs_list(context, kSignatureAlgorithms) != 1)
+        throw ServerError(std::format("TLS: this OpenSSL refused the signature algorithms {}: {}",
+                                      kSignatureAlgorithms, drain_openssl_errors()));
 }
 
 void apply_hardening_options(SSL_CTX* context, const TlsOptions& options) {
     // Renegotiation amplifies asymmetric work; TLS compression enables CRIME.
     SSL_CTX_set_options(context, SSL_OP_NO_RENEGOTIATION | SSL_OP_CIPHER_SERVER_PREFERENCE |
                                      SSL_OP_NO_COMPRESSION);
+
+    // Resumption MUST still run a key exchange: openssl.cnf can allow psk_ke, which resumes on the
+    // ticket's key alone and so falls with the first handshake to a quantum computer.
+    SSL_CTX_clear_options(context, SSL_OP_ALLOW_NO_DHE_KEX | SSL_OP_PREFER_NO_DHE_KEX);
 
     // Release record buffers while keep-alive connections idle.
     SSL_CTX_set_mode(context, SSL_MODE_RELEASE_BUFFERS);
@@ -210,26 +245,31 @@ void apply_hardening_options(SSL_CTX* context, const TlsOptions& options) {
 #endif
 }
 
-void apply_group_list(SSL_CTX* context, const TlsOptions& options, Logger& logger) {
-    if (!options.group_list.empty()) {
-        if (SSL_CTX_set1_groups_list(context, options.group_list.c_str()) != 1)
-            throw ServerError(
-                std::format("TLS: the key-exchange group list \"{}\" was rejected: {}",
-                            options.group_list, drain_openssl_errors()));
+void refuse_group_list_outside_policy(const std::string& group_list) {
+    const std::optional<std::string_view> outside = first_group_outside_policy(group_list);
+    if (!outside)
         return;
-    }
+    if (outside->empty())
+        throw ServerError(std::format(
+            "TLS: group_list \"{}\" names no key-exchange group; leave it empty for the default",
+            group_list));
+    throw ServerError(std::format(
+        "TLS: group_list names \"{}\", which is not an allowed group. CNSA 2.0 allows no key "
+        "exchange a quantum computer can break, so only these may be named: {:n}",
+        *outside, kPostQuantumGroups));
+}
 
-    // Preserve OpenSSL 3.5's post-quantum-first preference to resist harvest-now-decrypt-later.
-    if (SSL_CTX_set1_groups_list(context, kDefaultGroupList) == 1)
-        return;
-
-    const std::string hybrid_rejection = drain_openssl_errors();
-    if (SSL_CTX_set1_groups_list(context, kClassicalGroupList) != 1)
-        throw ServerError(std::format("TLS: the key-exchange group list \"{}\" was rejected: {}",
-                                      kClassicalGroupList, drain_openssl_errors()));
-    logger.writef(LogLevel::Warning,
-                  "tls: this OpenSSL has no post-quantum hybrid group, using {} ({})",
-                  kClassicalGroupList, hybrid_rejection);
+// Post-quantum only, with no classical fallback: traffic recorded today must stay unreadable to a
+// quantum computer later, so a listener that cannot offer ML-KEM does not start.
+void apply_group_list(SSL_CTX* context, const TlsOptions& options) {
+    const std::string group_list =
+        options.group_list.empty() ? std::string(kDefaultGroupList) : options.group_list;
+    refuse_group_list_outside_policy(group_list);
+    if (SSL_CTX_set1_groups_list(context, group_list.c_str()) != 1)
+        throw ServerError(std::format(
+            "TLS: this OpenSSL rejected the key-exchange group list \"{}\", and CNSA 2.0 allows no "
+            "classical fallback. OpenSSL 3.5 and later support every default group: {}",
+            group_list, drain_openssl_errors()));
 }
 
 void apply_session_policy(SSL_CTX* context, const TlsOptions& options) {
@@ -535,6 +575,139 @@ void refuse_crl_in_ca_bundle(const STACK_OF(X509_INFO)* bundle, const std::strin
     return text.data();
 }
 
+// The NID of an EC key's named curve; nullopt for explicit curve parameters.
+[[nodiscard]] std::optional<int> named_curve(const EVP_PKEY* key) noexcept {
+    std::array<char, kCurveNameBytes> name{};
+    size_t length = 0;
+    if (EVP_PKEY_get_group_name(key, name.data(), name.size(), &length) != 1)
+        return std::nullopt;
+    const int curve = OBJ_txt2nid(name.data());
+    if (curve == NID_undef)
+        return std::nullopt;
+    return curve;
+}
+
+[[nodiscard]] bool key_meets_cnsa(const EVP_PKEY* key) noexcept {
+    if (key == nullptr)
+        return false;
+    if (EVP_PKEY_is_a(key, "ML-DSA-87") == 1)
+        return true;
+    if (EVP_PKEY_is_a(key, "EC") == 1) {
+        const std::optional<int> curve = named_curve(key);
+        return curve.has_value() && std::ranges::contains(kCnsaCurves, *curve);
+    }
+    if (EVP_PKEY_is_a(key, "RSA") == 1 || EVP_PKEY_is_a(key, "RSA-PSS") == 1)
+        return EVP_PKEY_get_bits(key) >= kMinimumRsaKeyBits;
+    return false;
+}
+
+[[nodiscard]] bool signature_meets_cnsa(X509* certificate) noexcept {
+    // Exempt a self-signed certificate's own signature, as OpenSSL does: trust in it comes from
+    // the configuration that names it, never from that signature.
+    if ((X509_get_extension_flags(certificate) & EXFLAG_SS) != 0)
+        return true;
+    int digest = NID_undef;
+    int algorithm = NID_undef;
+    if (X509_get_signature_info(certificate, &digest, &algorithm, nullptr, nullptr) != 1)
+        return false;
+    if (digest == NID_undef)
+        return algorithm == NID_ML_DSA_87;
+    return std::ranges::contains(kCnsaSignatureDigests, digest);
+}
+
+[[nodiscard]] std::string describe_key(const EVP_PKEY* key) {
+    if (key == nullptr)
+        return "no readable public key";
+    if (EVP_PKEY_is_a(key, "EC") == 1) {
+        const std::optional<int> curve = named_curve(key);
+        if (!curve.has_value())
+            return "an ECDSA key on explicit curve parameters";
+        const char* const nist_name = EC_curve_nid2nist(*curve);
+        const char* const short_name = OBJ_nid2sn(*curve);
+        return std::format("an ECDSA {} key", nist_name != nullptr    ? nist_name
+                                              : short_name != nullptr ? short_name
+                                                                      : "unknown-curve");
+    }
+    if (EVP_PKEY_is_a(key, "RSA") == 1 || EVP_PKEY_is_a(key, "RSA-PSS") == 1)
+        return std::format("a {}-bit RSA key", EVP_PKEY_get_bits(key));
+    const char* const type = EVP_PKEY_get0_type_name(key);
+    return std::format("a key of type {}", type != nullptr ? type : "unknown");
+}
+
+[[nodiscard]] std::string describe_signature(X509* certificate) {
+    int digest = NID_undef;
+    int algorithm = NID_undef;
+    if (X509_get_signature_info(certificate, &digest, &algorithm, nullptr, nullptr) != 1)
+        return "a signature algorithm OpenSSL cannot identify";
+    const char* const name = digest != NID_undef ? OBJ_nid2sn(digest) : OBJ_nid2ln(algorithm);
+    return std::format("a signature made with {}", name != nullptr ? name : "an unknown algorithm");
+}
+
+// Names the certificate and what falls short, so an operator knows which one to reissue.
+void refuse_certificate_below_cnsa(X509* certificate, std::string_view source) {
+    const EVP_PKEY* const key = X509_get0_pubkey(certificate);
+    if (!key_meets_cnsa(key))
+        throw ServerError(std::format(
+            "TLS: the certificate {} in {} has {}; {}.",
+            distinguished_name_text(X509_get_subject_name(certificate)), source,
+            describe_key(key), kCnsaKeyRule));
+    if (!signature_meets_cnsa(certificate))
+        throw ServerError(std::format(
+            "TLS: the certificate {} in {} carries {}; {}.",
+            distinguished_name_text(X509_get_subject_name(certificate)), source,
+            describe_signature(certificate), kCnsaSignatureRule));
+}
+
+void refuse_server_chain_below_cnsa(SSL_CTX* context, const TlsOptions& options) {
+    const std::string source =
+        options.certificate_chain_pem.empty()
+            ? std::format("certificate_chain_file \"{}\"", options.certificate_chain_file)
+            : std::string("certificate_chain_pem");
+    X509* const leaf = SSL_CTX_get0_certificate(context);
+    if (leaf == nullptr)
+        throw ServerError(std::format("TLS: {} left no certificate to serve.", source));
+    refuse_certificate_below_cnsa(leaf, source);
+
+    // SSL_CTX_get0_chain_certs, spelled out so the cast to void* is explicit.
+    STACK_OF(X509)* chain = nullptr;
+    if (SSL_CTX_ctrl(context, SSL_CTRL_GET_CHAIN_CERTS, 0, static_cast<void*>(&chain)) != 1)
+        throw ServerError(std::format("TLS: cannot read back the chain loaded from {}: {}", source,
+                                      drain_openssl_errors()));
+    for (int index = 0; index < sk_X509_num(chain); ++index)
+        refuse_certificate_below_cnsa(sk_X509_value(chain, index), source);
+}
+
+void refuse_client_authorities_below_cnsa(const STACK_OF(X509_INFO)* bundle,
+                                          const std::string& path) {
+    const std::string source = std::format("client_ca_file \"{}\"", path);
+    for (int index = 0; index < sk_X509_INFO_num(bundle); ++index)
+        if (X509* const authority = sk_X509_INFO_value(bundle, index)->x509; authority != nullptr)
+            refuse_certificate_below_cnsa(authority, source);
+}
+
+// Holds every certificate of a client chain, trust anchor included, to the same rules. OpenSSL
+// never asks its security callback about a peer's certificates, so the check lives here.
+int refuse_client_chain_below_cnsa(int preverified, X509_STORE_CTX* store) noexcept {
+    if (preverified != 1)
+        return preverified;
+    X509* const certificate = X509_STORE_CTX_get_current_cert(store);
+    if (certificate == nullptr) {
+        X509_STORE_CTX_set_error(store, X509_V_ERR_UNSPECIFIED);
+        return 0;
+    }
+    if (!key_meets_cnsa(X509_get0_pubkey(certificate))) {
+        X509_STORE_CTX_set_error(store, X509_STORE_CTX_get_error_depth(store) == 0
+                                            ? X509_V_ERR_EE_KEY_TOO_SMALL
+                                            : X509_V_ERR_CA_KEY_TOO_SMALL);
+        return 0;
+    }
+    if (!signature_meets_cnsa(certificate)) {
+        X509_STORE_CTX_set_error(store, X509_V_ERR_CA_MD_TOO_WEAK);
+        return 0;
+    }
+    return 1;
+}
+
 void refuse_stale_crl(const X509_CRL* crl, const std::string& path) {
     const ASN1_TIME* const next_update = X509_CRL_get0_nextUpdate(crl);
 
@@ -666,6 +839,7 @@ void configure_client_verification(SSL_CTX* context, const TlsOptions& options) 
 
     const X509InfoStackPtr ca_bundle = read_pem_objects(options.client_ca_file, "client CA bundle");
     refuse_crl_in_ca_bundle(ca_bundle.get(), options.client_ca_file);
+    refuse_client_authorities_below_cnsa(ca_bundle.get(), options.client_ca_file);
 
     if (SSL_CTX_load_verify_locations(context, options.client_ca_file.c_str(), nullptr) != 1)
         throw ServerError(std::format("TLS: cannot load the client CA bundle \"{}\": {}",
@@ -688,7 +862,7 @@ void configure_client_verification(SSL_CTX* context, const TlsOptions& options) 
     if (options.require_client_certificate)
         // SSL_VERIFY_PEER alone still permits a missing certificate.
         verify_mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
-    SSL_CTX_set_verify(context, verify_mode, nullptr);
+    SSL_CTX_set_verify(context, verify_mode, &refuse_client_chain_below_cnsa);
 
     bind_resumption_to_client_verification(context);
 }
@@ -767,12 +941,15 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& options, Logger
         throw ServerError(std::format("TLS: SSL_CTX_new failed: {}", drain_openssl_errors()));
 
     reject_unsupported_alpn(options);
-    apply_protocol_floor(context.get(), options);
+    apply_protocol_floor(context.get());
     apply_hardening_options(context.get(), options);
-    apply_group_list(context.get(), options, logger);
+    apply_cipher_suites(context.get());
+    apply_signature_algorithms(context.get());
+    apply_group_list(context.get(), options);
     apply_session_policy(context.get(), options);
     SSL_CTX_set_alpn_select_cb(context.get(), &select_alpn_protocol, nullptr);
     load_certificate_material(context.get(), options);
+    refuse_server_chain_below_cnsa(context.get(), options);
     configure_client_verification(context.get(), options);
 
     const std::chrono::system_clock::time_point not_after =

@@ -57,11 +57,15 @@ constexpr unsigned kRoomyTable = 64;
 // Far enough away that any bytes received at all keep a reservation on pace.
 constexpr std::chrono::hours kDistantDeadline{1};
 
-// Ten reservations fit, so one source often holds three more than another and a reclaim is fair.
+// Ten reservations fit. Three threads charge for one busy source and one for two quiet sources, so
+// the busy source holds the three more a fair reclaim needs, whatever the schedule.
 constexpr size_t kRaceBudget = 3'000;
 constexpr unsigned kReclaimRoundsPerThread = 2'000;
 constexpr size_t kReclaimHeldPerThread = 4;
 constexpr unsigned kEveryFewRounds = 3;
+constexpr unsigned kBusySourceThreads = 3;
+constexpr uint8_t kBusySource = 1;
+constexpr unsigned kQuietSources = 2;
 
 constexpr unsigned kSlashOne = 1;
 constexpr unsigned kSlashSeventeen = 17;
@@ -898,31 +902,45 @@ TEST_CASE("a remote newcomer never reclaims a loopback reservation") {
 TEST_CASE("reclaims racing with charges, refunds and closes leave the budget exact") {
     RecordingEvictionListener listener;
     ServerState state(kRoomyTable, kRoomyTable, {}, {}, kRaceBudget);
+    // Every thread charges before any thread closes, so the budget fills on any CPU count.
+    std::barrier round_charged(kCompetingThreads);
+    std::atomic<bool> competitor_failed{false};
 
     {
         std::vector<std::jthread> competitors;
         for (unsigned thread = 0; thread < kCompetingThreads; ++thread)
-            competitors.emplace_back([&state, &listener, thread] {
-                std::deque<Admission> held;
-                for (unsigned round = 0; round < kReclaimRoundsPerThread; ++round) {
-                    const auto source =
-                        static_cast<uint8_t>((round + thread) % kCompetingSources + 1);
-                    Admission admission = state.admit(peer(source), &listener);
-                    if (!admission.has_value())
-                        continue;
-                    if (admission->charge_buffered_bytes(kReservationBytes)) {
-                        if (round % kEveryFewRounds == 0)
-                            admission->refund_buffered_bytes(kTenthOfAReservation);
-                        else if (round % kEveryFewRounds == 1)
-                            admission->mark_serving();
+            competitors.emplace_back([&state, &listener, &round_charged, &competitor_failed,
+                                      thread] {
+                try {
+                    std::deque<Admission> held;
+                    for (unsigned round = 0; round < kReclaimRoundsPerThread; ++round) {
+                        const auto source =
+                            thread < kBusySourceThreads
+                                ? kBusySource
+                                : static_cast<uint8_t>(kBusySource + 1 + round % kQuietSources);
+                        Admission admission = state.admit(peer(source), &listener);
+                        if (admission.has_value() &&
+                            admission->charge_buffered_bytes(kReservationBytes)) {
+                            if (round % kEveryFewRounds == 0)
+                                admission->refund_buffered_bytes(kTenthOfAReservation);
+                            else if (round % kEveryFewRounds == 1)
+                                admission->mark_serving();
+                        }
+                        if (admission.has_value())
+                            held.push_back(std::move(admission));
+                        round_charged.arrive_and_wait();
+                        if (held.size() > kReclaimHeldPerThread)
+                            held.pop_front();
                     }
-                    held.push_back(std::move(admission));
-                    if (held.size() > kReclaimHeldPerThread)
-                        held.pop_front();
+                } catch (const std::exception&) {
+                    competitor_failed.store(true);
+                    // Leave the barrier, or the other threads wait for this one forever.
+                    round_charged.arrive_and_drop();
                 }
             });
     }
 
+    REQUIRE_FALSE_MESSAGE(competitor_failed.load(), "a competing thread threw");
     REQUIRE_MESSAGE(listener.notifications() > 0,
                     "no reservation was ever reclaimed, so this exercised nothing it claims to");
     auto probe = state.admit(peer(kCompetingSources + 1));

@@ -11,7 +11,9 @@ readonly CERTIFICATE_SUBJECT="/CN=status-server"
 
 readonly VALIDITY_DAYS=1
 
-readonly KEY_CURVE=P-256
+# P-384 signed with SHA-384: the listener refuses to serve a certificate below CNSA 2.0.
+readonly KEY_CURVE=P-384
+readonly SIGNATURE_DIGEST=-sha384
 
 if [ -f "$CERTIFICATE_FILE" ] && [ -f "$PRIVATE_KEY_FILE" ]; then
     echo "ok: reusing the certificate already present in ${TLS_DIRECTORY}"
@@ -20,6 +22,7 @@ fi
 
 openssl req -x509 -noenc \
     -newkey ec -pkeyopt "ec_paramgen_curve:${KEY_CURVE}" \
+    "$SIGNATURE_DIGEST" \
     -subj "$CERTIFICATE_SUBJECT" \
     -addext "subjectAltName=${SUBJECT_ALT_NAMES}" \
     -days "$VALIDITY_DAYS" \

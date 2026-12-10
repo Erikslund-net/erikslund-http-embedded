@@ -37,7 +37,6 @@ namespace erikslund::http {
 namespace {
 
 constexpr std::string_view kTls13Name = "1.3";
-constexpr std::string_view kTls12Name = "1.2";
 
 constexpr std::string_view kSupportedAlpnProtocol = "http/1.1";
 
@@ -80,11 +79,24 @@ constexpr unsigned char kAsciiDelete = 0x7F;
 
 [[nodiscard]] std::optional<std::string> problem_with_tls(const TlsConfig& tls,
                                                           size_t listener_index) {
-    if (tls.minimum_version != kTls13Name && tls.minimum_version != kTls12Name)
+    if (tls.minimum_version != kTls13Name)
         return std::format(
-            "listeners[{}].tls.minimum_version is \"{}\"; the accepted values are \"1.3\" and "
-            "\"1.2\"",
+            "listeners[{}].tls.minimum_version is \"{}\"; TLS 1.3 is the only supported version, "
+            "because CNSA 2.0 allows nothing older, so the only accepted value is \"1.3\"",
             listener_index, tls.minimum_version);
+
+    if (!tls.group_list.empty()) {
+        if (const auto outside = first_group_outside_policy(tls.group_list)) {
+            if (outside->empty())
+                return std::format("listeners[{}].tls.group_list \"{}\" names no group; leave it "
+                                   "empty for the default",
+                                   listener_index, tls.group_list);
+            return std::format(
+                "listeners[{}].tls.group_list names \"{}\", which is not an allowed group; CNSA "
+                "2.0 allows no key exchange a quantum computer can break, so name only: {:n}",
+                listener_index, *outside, kPostQuantumGroups);
+        }
+    }
 
     for (const std::string_view protocol : comma_separated(tls.alpn_protocols)) {
         if (protocol != kSupportedAlpnProtocol)
@@ -250,8 +262,6 @@ struct NamedByteLimit {
     tls.enabled = config.enabled;
     tls.certificate_chain_file = config.certificate_chain_file;
     tls.private_key_file = config.private_key_file;
-    tls.minimum_version =
-        config.minimum_version == kTls12Name ? TlsVersion::Tls12 : TlsVersion::Tls13;
     tls.client_ca_file = config.client_ca_file;
     tls.client_crl_file = config.client_crl_file;
     tls.require_client_certificate = config.require_client_certificate;

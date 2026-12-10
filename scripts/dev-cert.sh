@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 
 : "${OUTPUT_DIR:=dev-certificates}"
 : "${DAYS:=365}"
-: "${CURVE:=prime256v1}"
+# P-384 signed with SHA-384: the TLS listener refuses a certificate below CNSA 2.0.
+: "${CURVE:=secp384r1}"
 : "${FORCE:=0}"
 
 IMAGE=erikslund-http-build
@@ -21,6 +22,7 @@ mkdir -p "$OUTPUT_DIR"
 if [ -f "$OUTPUT_DIR/$CERTIFICATE_NAME" ] && [ -f "$OUTPUT_DIR/$PRIVATE_KEY_NAME" ] &&
         [ "$FORCE" != "1" ]; then
     echo "==> already present in $OUTPUT_DIR/ (FORCE=1 to replace)"
+    echo "    The listener refuses an older P-256 pair; FORCE=1 replaces it with P-384."
 else
     echo "==> image"
     docker build -t "$IMAGE" docker
@@ -34,6 +36,7 @@ else
         "$IMAGE" \
         req -x509 -noenc \
         -newkey ec -pkeyopt "ec_paramgen_curve:$CURVE" \
+        -sha384 \
         -keyout "/out/$PRIVATE_KEY_NAME" \
         -out "/out/$CERTIFICATE_NAME" \
         -days "$DAYS" \

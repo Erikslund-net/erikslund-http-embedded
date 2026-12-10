@@ -171,7 +171,8 @@ public:
     Server(Server&&) = delete("reactor threads hold a pointer to this Server");
     Server& operator=(Server&&) = delete("reactor threads hold a pointer to this Server");
 
-    // Returns after every listener is accepting. Startup failures throw ServerError.
+    // Returns after every listener is accepting. Startup failures throw ServerError, as does TLS
+    // material below the CNSA 2.0 rules in tls.hpp.
     void start();
 
     // Joins every worker and rethrows the first reactor failure.
@@ -193,7 +194,7 @@ public:
     // Registers server and library metrics before start(). The registry must outlive the Server.
     void install_metrics(MetricsRegistry& registry);
 
-    // Validates all TLS replacements first; failure leaves the old contexts in place.
+    // Validates every TLS replacement first, CNSA 2.0 rules included; failure keeps the old ones.
     // Success invalidates tickets and ends every open connection of a listener with
     // client_ca_file; other listeners keep theirs. On such a listener:
     // - an idle keep-alive connection closes at once;

@@ -78,3 +78,33 @@ erikslund_http_add_test_run(descriptor_pressure "--test-suite=descriptor pressur
 erikslund_http_add_test_run(resident_memory "--test-suite=resident memory")
 set_tests_properties(descriptor_pressure resident_memory PROPERTIES
                      LABELS resource-pressure RUN_SERIAL TRUE)
+
+# Runs one test case under an openssl.cnf whose system_default section is `settings`, for policy
+# the listener must hold although OpenSSL's own default already would.
+function(erikslund_http_add_weakened_openssl_run name test_case settings)
+    set(openssl_conf ${CMAKE_CURRENT_BINARY_DIR}/${name}.cnf)
+    file(WRITE ${openssl_conf}
+        "openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_module\n"
+        "[ssl_module]\nsystem_default = system_default_section\n"
+        "[system_default_section]\n${settings}\n")
+    erikslund_http_add_test_run(${name} "--test-case=${test_case}")
+
+    # Fail a run that matches no case: doctest reports an empty run as a success.
+    set_tests_properties(${name} PROPERTIES
+                         ENVIRONMENT "OPENSSL_CONF=${openssl_conf}"
+                         FAIL_REGULAR_EXPRESSION "test cases: +0 \\|")
+endfunction()
+
+if(ERIKSLUND_HTTP_TLS_01)
+    # Resumption MUST still exchange keys although openssl.cnf allows psk_ke, which OpenSSL leaves
+    # off by default; only this run notices if the listener stops clearing it.
+    erikslund_http_add_weakened_openssl_run(resumption_with_psk_ke_allowed
+        a_resumed_session_still_runs_a_post_quantum_key_exchange
+        "Options = AllowNoDHEKEX,PreferNoDHEKEX")
+
+    # CertificateRequest MUST offer only CNSA schemes although openssl.cnf allows SHA-256. Unset, it
+    # falls back to the server's list, so only this run notices if the listener stops setting it.
+    erikslund_http_add_weakened_openssl_run(client_signatures_with_sha_256_allowed
+        refuses_a_client_that_can_sign_its_certificate_only_with_a_sha_256_scheme
+        "ClientSignatureAlgorithms = rsa_pss_rsae_sha256:rsa_pss_rsae_sha384")
+endif()

@@ -42,7 +42,8 @@ void move_phase(std::atomic<SlotPhase>& phase, std::initializer_list<SlotPhase> 
                 SlotPhase next) noexcept {
     SlotPhase current = phase.load(std::memory_order_acquire);
     while (std::ranges::contains(eligible, current))
-        if (phase.compare_exchange_weak(current, next, std::memory_order_acq_rel))
+        if (phase.compare_exchange_weak(current, next, std::memory_order_seq_cst,
+                                        std::memory_order_acquire))
             return;
 }
 
@@ -267,10 +268,10 @@ void ConnectionAdmission::note_received_bytes(size_t bytes) noexcept {
 bool ConnectionAdmission::reservation_reclaimed() const noexcept {
     if (!has_slot_)
         return false;
-    // Pairs with the fence in take_reservation: a request just marked serving sees the reclaim, or
-    // the reclaim sees it serving and hands the reservation back.
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    return slot_->reserved_bytes.load(std::memory_order_acquire) == kReclaimedReservation;
+    // seq_cst, like move_phase() and take_reservation(): a request just marked serving sees the
+    // reclaim, or the reclaim sees it serving and hands the reservation back. NEVER use a fence
+    // here instead: ThreadSanitizer cannot model one, and GCC warns under -fsanitize=thread.
+    return slot_->reserved_bytes.load(std::memory_order_seq_cst) == kReclaimedReservation;
 }
 
 void ConnectionAdmission::release() noexcept {
@@ -506,10 +507,9 @@ size_t ServerState::take_reservation(AdmissionSlot& slot) noexcept {
     } while (!slot.reserved_bytes.compare_exchange_weak(reserved, kReclaimedReservation,
                                                         std::memory_order_seq_cst));
 
-    // Pairs with the fence in reservation_reclaimed: a request its owner began serving meanwhile
-    // keeps its bytes.
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (slot.phase.load(std::memory_order_acquire) == SlotPhase::Waiting)
+    // seq_cst, like move_phase() and reservation_reclaimed(): a request its owner began serving
+    // meanwhile keeps its bytes.
+    if (slot.phase.load(std::memory_order_seq_cst) == SlotPhase::Waiting)
         return reserved;
     return_reservation(slot, reserved);
     return 0;

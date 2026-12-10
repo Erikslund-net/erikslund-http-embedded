@@ -251,7 +251,7 @@ enum class CertificateRole : uint8_t {
 [[nodiscard]] Credentials issue_certificate(std::string_view common_name, CertificateRole role,
                                             const Credentials* issuer,
                                             long lifetime_seconds = kYearInSeconds) {
-    const EvpPkeyPtr key(EVP_EC_gen("P-256"));
+    const EvpPkeyPtr key(EVP_EC_gen("P-384"));
     const X509Ptr certificate(X509_new());
     if (!key || !certificate)
         return {};
@@ -296,7 +296,7 @@ enum class CertificateRole : uint8_t {
     if (key_usage != nullptr && !add_extension(certificate.get(), NID_key_usage, key_usage))
         return {};
 
-    if (X509_sign(certificate.get(), issuer_key ? issuer_key.get() : key.get(), EVP_sha256()) == 0)
+    if (X509_sign(certificate.get(), issuer_key ? issuer_key.get() : key.get(), EVP_sha384()) == 0)
         return {};
 
     const BioPtr certificate_bio(BIO_new(BIO_s_mem()));
@@ -354,7 +354,7 @@ enum class CertificateRole : uint8_t {
     }
 
     if (X509_CRL_sort(crl.get()) != 1 ||
-        X509_CRL_sign(crl.get(), issuer_key.get(), EVP_sha256()) == 0)
+        X509_CRL_sign(crl.get(), issuer_key.get(), EVP_sha384()) == 0)
         return {};
 
     const BioPtr output(BIO_new(BIO_s_mem()));
@@ -598,10 +598,8 @@ void wait_until_lapsed(std::string_view crl_pem) {
 
 struct ResumptionRoute {
     std::string_view description;
-    TlsVersion minimum_version = TlsVersion::Tls13;
     bool session_tickets = true;
     bool early_data = false;
-    int client_maximum_version = 0;
     bool client_offers_tickets = true;
     bool resumes_while_certificate_is_valid = false;
 };
@@ -609,18 +607,6 @@ struct ResumptionRoute {
 constexpr std::array kResumptionRoutes{
     ResumptionRoute{.description = "a TLS 1.3 stateless ticket",
                     .resumes_while_certificate_is_valid = true},
-    ResumptionRoute{.description = "a TLS 1.2 ticket",
-                    .minimum_version = TlsVersion::Tls12,
-                    .client_maximum_version = TLS1_2_VERSION,
-                    .resumes_while_certificate_is_valid = true},
-    ResumptionRoute{.description = "a TLS 1.2 session id on a listener with tickets",
-                    .minimum_version = TlsVersion::Tls12,
-                    .client_maximum_version = TLS1_2_VERSION,
-                    .client_offers_tickets = false},
-    ResumptionRoute{.description = "a TLS 1.2 session id on a listener without tickets",
-                    .minimum_version = TlsVersion::Tls12,
-                    .session_tickets = false,
-                    .client_maximum_version = TLS1_2_VERSION},
     ResumptionRoute{.description = "a TLS 1.3 ticket on a listener with early_data set",
                     .early_data = true,
                     .resumes_while_certificate_is_valid = true},
@@ -631,7 +617,6 @@ constexpr std::array kResumptionRoutes{
 [[nodiscard]] Listener route_listener(const PemFile& authority_bundle,
                                       const ResumptionRoute& route) {
     Listener listener = mutual_listener(authority_bundle);
-    listener.tls.minimum_version = route.minimum_version;
     listener.tls.session_tickets = route.session_tickets;
     listener.tls.early_data = route.early_data;
     return listener;
@@ -640,7 +625,6 @@ constexpr std::array kResumptionRoutes{
 [[nodiscard]] TlsClientOptions route_client_options(const ClientFiles& files,
                                                     const ResumptionRoute& route) {
     TlsClientOptions tls_options = files.tls_options();
-    tls_options.maximum_version = route.client_maximum_version;
     tls_options.offers_session_tickets = route.client_offers_tickets;
     return tls_options;
 }
@@ -652,7 +636,6 @@ void check_ticket_expiry(const Listener& listener, const ClientFiles& files,
     options.listeners.clear();
     for (const ResumptionRoute& route : kResumptionRoutes) {
         Listener configured = listener;
-        configured.tls.minimum_version = route.minimum_version;
         configured.tls.session_tickets = route.session_tickets;
         configured.tls.early_data = route.early_data;
         options.listeners.push_back(std::move(configured));
@@ -945,14 +928,6 @@ TEST_CASE("a_client_whose_certificate_has_expired_cannot_keep_chaining_tickets_i
 }
 
 TEST_CASE("a_client_in_good_standing_offering_a_ticket_from_before_a_reload_gets_a_fresh_one") {
-    TlsVersion minimum_version = TlsVersion::Tls13;
-    int client_maximum_version = 0;
-    SUBCASE("a_tls_1_3_ticket") {}
-    SUBCASE("a_tls_1_2_ticket") {
-        minimum_version = TlsVersion::Tls12;
-        client_maximum_version = TLS1_2_VERSION;
-    }
-
     const Credentials root = issue_root();
     const Credentials client = issue_client(kClientCommonName, root);
     REQUIRE(root.valid());
@@ -963,12 +938,9 @@ TEST_CASE("a_client_in_good_standing_offering_a_ticket_from_before_a_reload_gets
     REQUIRE(bundle.valid());
     REQUIRE(client_files.valid());
 
-    Listener listener = mutual_listener(bundle);
-    listener.tls.minimum_version = minimum_version;
-    const auto fixture = started_identity_server(std::move(listener));
+    const auto fixture = started_identity_server(mutual_listener(bundle));
 
-    TlsClientOptions tls_options = client_files.tls_options();
-    tls_options.maximum_version = client_maximum_version;
+    const TlsClientOptions tls_options = client_files.tls_options();
 
     const Attempt first = attempt_identity(fixture->port(), tls_options);
     REQUIRE_MESSAGE(first.served, "a certificate in date has to pass a full handshake");

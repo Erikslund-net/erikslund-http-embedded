@@ -205,7 +205,7 @@ struct CertificateMaterial {
 [[nodiscard]] CertificateMaterial mint_self_signed_certificate(std::string_view common_name) {
     CertificateMaterial material;
 
-    const EvpPkeyPtr key(EVP_EC_gen("P-256"));
+    const EvpPkeyPtr key(EVP_EC_gen("P-384"));
     if (!key)
         return material;
 
@@ -243,7 +243,7 @@ struct CertificateMaterial {
     if (!add_extension(certificate.get(), NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1"))
         return material;
 
-    if (X509_sign(certificate.get(), key.get(), EVP_sha256()) == 0)
+    if (X509_sign(certificate.get(), key.get(), EVP_sha384()) == 0)
         return material;
 
     const BioPtr certificate_bio(BIO_new(BIO_s_mem()));
@@ -294,7 +294,7 @@ enum class CertificateRole : uint8_t { Leaf, Authority };
     if (!issuer_certificate || !issuer_key)
         return material;
 
-    const EvpPkeyPtr key(EVP_EC_gen("P-256"));
+    const EvpPkeyPtr key(EVP_EC_gen("P-384"));
     const X509Ptr certificate(X509_new());
     if (!key || !certificate)
         return material;
@@ -338,7 +338,7 @@ enum class CertificateRole : uint8_t { Leaf, Authority };
         !add_extension(certificate.get(), NID_ext_key_usage, "clientAuth"))
         return material;
 
-    if (X509_sign(certificate.get(), issuer_key.get(), EVP_sha256()) == 0)
+    if (X509_sign(certificate.get(), issuer_key.get(), EVP_sha384()) == 0)
         return material;
 
     const BioPtr certificate_bio(BIO_new(BIO_s_mem()));

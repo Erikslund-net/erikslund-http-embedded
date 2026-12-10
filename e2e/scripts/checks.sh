@@ -261,6 +261,10 @@ check_tls_handshake() {
         "the served chain verifies against the certificate the stack minted"
     assert_contains "$transcript" 'Negotiated TLS1.3 group: X25519MLKEM768' \
         "the handshake keeps the post-quantum hybrid group"
+    assert_contains "$transcript" 'Cipher is TLS_AES_256_GCM_SHA384' \
+        "the one CNSA 2.0 cipher suite protects the session"
+    assert_contains "$transcript" 'Peer signature type: ecdsa_secp384r1_sha384' \
+        "the server signs its handshake with P-384 and SHA-384"
 
     local status version
     status=$(http_status "${TLS_ORIGIN}/healthz" --cacert "$CERTIFICATE_FILE")
@@ -271,6 +275,52 @@ check_tls_handshake() {
     assert_equals "$version" "1.1" "the protocol spoken over TLS is the one ALPN selected"
 
     ok "7778 negotiates TLS 1.3 with X25519MLKEM768, ALPN http/1.1, and a verifying chain"
+}
+
+tls_transcript() {
+    printf '' | openssl s_client -connect "${TLS_HOST}:${TLS_PORT}" \
+        -servername "$TLS_HOST" -CAfile "$CERTIFICATE_FILE" -alpn http/1.1 "$@" 2>&1 || true
+}
+
+assert_tls_refused() {
+    local description="$1"
+    shift
+    local transcript
+    transcript=$(tls_transcript "$@")
+    assert_contains "$transcript" 'Cipher is (NONE)' "${description} is refused"
+}
+
+check_tls_cnsa_policy() {
+    local group transcript
+    for group in SecP384r1MLKEM1024 MLKEM1024; do
+        transcript=$(tls_transcript -groups "$group")
+        assert_contains "$transcript" "Negotiated TLS1.3 group: ${group}" \
+            "a client able to do ML-KEM-1024 gets it"
+    done
+    transcript=$(tls_transcript -groups "X25519MLKEM768:SecP384r1MLKEM1024")
+    assert_contains "$transcript" 'Negotiated TLS1.3 group: SecP384r1MLKEM1024' \
+        "the server prefers ML-KEM-1024 to the client's first choice"
+
+    # Match the floor's own alert: on this P-384 certificate TLS 1.2 fails anyway, for want of a
+    # classical group, so a bare refusal would hide a lowered floor.
+    transcript=$(tls_transcript -tls1_2)
+    assert_contains "$transcript" 'alert protocol version' \
+        "a TLS 1.2 client is refused by the TLS 1.3 floor"
+    assert_tls_refused "a client offering only AES-128-GCM" -ciphersuites TLS_AES_128_GCM_SHA256
+    assert_tls_refused "a client offering only ChaCha20-Poly1305" \
+        -ciphersuites TLS_CHACHA20_POLY1305_SHA256
+    assert_tls_refused "a client offering only classical groups" -groups X25519:P-256:P-384
+    assert_tls_refused "a client offering only ML-KEM-512" -groups MLKEM512
+
+    local curl_status=0
+    curl --silent --output /dev/null --max-time "$REQUEST_TIMEOUT_SECONDS" \
+        --cacert "$CERTIFICATE_FILE" --curves X25519:P-256 "${TLS_ORIGIN}/healthz" \
+        || curl_status=$?
+    if [ "$curl_status" -eq 0 ]; then
+        fail "curl offering only classical groups was served"
+    fi
+
+    ok "7778 holds to CNSA 2.0: ML-KEM-1024 when offered; no TLS 1.2, AES-128, ChaCha or classical"
 }
 
 check_alpn_h2_refused() {
@@ -447,6 +497,7 @@ usage: e2e-checks.sh <check> [argument]
   conditional-get              a validator-quoting second fetch is answered 304
   host-required                hand-written requests naming no or two authorities are refused
   tls-handshake                TLS 1.3, ALPN http/1.1, verifying chain, PQ hybrid group
+  tls-cnsa-policy              ML-KEM-1024 when offered; weaker versions, suites, groups refused
   alpn-h2-refused              a client offering only h2 is refused, never given h2
   listeners-agree              plaintext and TLS serve byte-identical content
   cidr-allows-listed-peer      an allowlisted peer is served
@@ -476,6 +527,7 @@ main() {
     conditional-get) check_conditional_get ;;
     host-required) check_host_required ;;
     tls-handshake) check_tls_handshake ;;
+    tls-cnsa-policy) check_tls_cnsa_policy ;;
     alpn-h2-refused) check_alpn_h2_refused ;;
     listeners-agree) check_listeners_agree ;;
     cidr-allows-listed-peer) check_cidr_allows_listed_peer ;;

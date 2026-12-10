@@ -127,6 +127,9 @@ run_checklist() {
     tester tls-handshake
     tester alpn-h2-refused
 
+    step "CNSA 2.0 on 7778: ML-KEM-1024 when offered, every weaker offer refused"
+    tester tls-cnsa-policy
+
     step "the plaintext and TLS listeners serve the same content"
     tester listeners-agree
 

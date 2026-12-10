@@ -2,6 +2,7 @@
 
 #if ERIKSLUND_HTTP_TLS
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -56,10 +57,31 @@ constexpr std::string_view kCloseConnectionField = "Connection: close\r\n";
 
 constexpr std::string_view kHttp11Protocol = "http/1.1";
 
-constexpr std::string_view kP384Group = "P-384";
-constexpr std::string_view kP384GroupTlsName = "secp384r1";
-constexpr std::string_view kX25519Group = "X25519";
 constexpr std::string_view kHybridGroupName = "X25519MLKEM768";
+constexpr std::string_view kMlKem1024Group = "MLKEM1024";
+constexpr std::string_view kHybridMlKem1024Group = "SecP384r1MLKEM1024";
+
+constexpr std::array kDefaultGroups{kHybridMlKem1024Group, kMlKem1024Group, kHybridGroupName};
+
+// Each lists X25519MLKEM768 first, the way today's clients do; '*' marks a key share.
+constexpr std::array<std::string_view, 3> kClientsThatCanDoMlKem1024{
+    "*X25519MLKEM768:*MLKEM1024:*SecP384r1MLKEM1024",
+    "*X25519MLKEM768:SecP384r1MLKEM1024",
+    "*X25519MLKEM768:MLKEM1024",
+};
+
+struct AllowedServerKey {
+    std::string_view description;
+    test::CertificateKey key;
+};
+
+constexpr std::array kAllowedServerKeys{
+    AllowedServerKey{"an ML-DSA-87 key", test::CertificateKey::MlDsa87},
+    AllowedServerKey{"an ECDSA P-384 key", test::CertificateKey::P384},
+    AllowedServerKey{"an ECDSA P-521 key", test::CertificateKey::P521},
+    AllowedServerKey{"a 3072-bit RSA key", test::CertificateKey::Rsa3072},
+    AllowedServerKey{"a 3072-bit RSA-PSS key", test::CertificateKey::RsaPss3072},
+};
 
 constexpr uint32_t kAdvertisedEarlyDataBytes = 16'384;
 
@@ -158,48 +180,27 @@ void use_inline_credentials(TlsOptions& tls, const PemCredentials& credentials,
 
 } // namespace
 
-TEST_CASE("a_listener_floored_at_tls_1_2_serves_a_client_that_stops_at_tls_1_2") {
-    Listener listener = tls_loopback_listener();
-    listener.tls.minimum_version = TlsVersion::Tls12;
-    const auto fixture = started_test_server(make_router(), options_serving(std::move(listener)));
-
-    TlsClientOptions capped = offering_http11();
-    capped.maximum_version = TLS1_2_VERSION;
-    TestClient legacy;
-    REQUIRE_MESSAGE(legacy.connect_tls(fixture->port(), capped),
-                    std::format("the floor is 1.2 and a 1.2 client was still refused: {}",
-                                legacy.tls_error()));
-    CHECK(legacy.tls().negotiated_version() == TLS1_2_VERSION);
-    CHECK(serves_hello(legacy));
-
-    TestClient current;
-    REQUIRE(current.connect_tls(fixture->port(), offering_http11()));
-    CHECK_MESSAGE(current.tls().negotiated_version() == TLS1_3_VERSION,
-                  "lowering the floor must not lower what a capable client negotiates");
-}
-
 TEST_CASE("a_listener_given_a_group_list_negotiates_only_the_groups_it_names") {
     Listener listener = tls_loopback_listener();
-    listener.tls.group_list = std::string(kP384Group);
+    listener.tls.group_list = std::string(kMlKem1024Group);
     const auto fixture = started_test_server(make_router(), options_serving(std::move(listener)));
 
     TlsClientOptions outside = offering_http11();
-    outside.group_list = std::string(kX25519Group);
+    outside.group_list = std::string(kHybridGroupName);
     TestClient refused;
     CHECK_MESSAGE(!refused.connect_tls(fixture->port(), outside),
                   "a client offering only a group off the list completed a handshake");
 
     TlsClientOptions inside = offering_http11();
-    inside.group_list = std::string(kP384Group);
+    inside.group_list = std::string(kMlKem1024Group);
     TestClient accepted;
     REQUIRE_MESSAGE(accepted.connect_tls(fixture->port(), inside),
                     std::format("a client offering the listed group was refused: {}",
                                 accepted.tls_error()));
-    CHECK(accepted.tls().negotiated_group() == kP384GroupTlsName);
+    CHECK(accepted.tls().negotiated_group() == kMlKem1024Group);
     CHECK(serves_hello(accepted));
 }
 
-#if OPENSSL_VERSION_NUMBER >= 0x30500000L
 TEST_CASE("a_listener_with_no_group_list_prefers_the_post_quantum_hybrid") {
     const auto fixture =
         started_test_server(make_router(), options_serving(tls_loopback_listener()));
@@ -209,15 +210,64 @@ TEST_CASE("a_listener_with_no_group_list_prefers_the_post_quantum_hybrid") {
     CHECK_MESSAGE(client.tls().negotiated_group() == kHybridGroupName,
                   "a capable client has to get the group that resists harvest-now-decrypt-later");
 }
-#endif
+
+TEST_CASE("a_listener_with_no_group_list_negotiates_each_cnsa_group_a_client_offers_alone") {
+    const auto fixture =
+        started_test_server(make_router(), options_serving(tls_loopback_listener()));
+
+    for (const std::string_view group : kDefaultGroups) {
+        CAPTURE(group);
+        TlsClientOptions only_this_group = offering_http11();
+        only_this_group.group_list = std::string(group);
+        TestClient client;
+        REQUIRE_MESSAGE(client.connect_tls(fixture->port(), only_this_group),
+                        std::format("a client offering only {} was refused: {}", group,
+                                    client.tls_error()));
+        CHECK(client.tls().negotiated_group() == group);
+        CHECK(serves_hello(client));
+    }
+}
+
+TEST_CASE("a_listener_with_no_group_list_prefers_ml_kem_1024_whenever_the_client_can_do_it") {
+    const auto fixture =
+        started_test_server(make_router(), options_serving(tls_loopback_listener()));
+
+    for (const std::string_view client_groups : kClientsThatCanDoMlKem1024) {
+        CAPTURE(client_groups);
+        TlsClientOptions capable = offering_http11();
+        capable.group_list = std::string(client_groups);
+        TestClient client;
+        REQUIRE_MESSAGE(client.connect_tls(fixture->port(), capable),
+                        std::format("a client offering ML-KEM-1024 was refused: {}",
+                                    client.tls_error()));
+        const std::string negotiated = client.tls().negotiated_group();
+        CHECK_MESSAGE((negotiated == kHybridMlKem1024Group || negotiated == kMlKem1024Group),
+                      std::format("negotiated {}; CNSA 2.0 asks for ML-KEM-1024", negotiated));
+    }
+}
+
+TEST_CASE("starts_and_serves_with_every_server_key_cnsa_2_0_allows") {
+    for (const AllowedServerKey& allowed : kAllowedServerKeys) {
+        CAPTURE(allowed.description);
+        const PemCredentials credentials = issue_certificate(
+            CertificateProfile{.common_name = kLeafCommonName, .key = allowed.key});
+        REQUIRE(credentials.valid());
+
+        Listener listener = tls_loopback_listener();
+        use_inline_credentials(listener.tls, credentials);
+        const auto fixture =
+            started_test_server(make_router(), options_serving(std::move(listener)));
+
+        TestClient client;
+        REQUIRE_MESSAGE(client.connect_tls(fixture->port(), offering_http11()),
+                        std::format("a client was refused by a listener holding {}: {}",
+                                    allowed.description, client.tls_error()));
+        CHECK(serves_hello(client));
+    }
+}
 
 TEST_CASE("issues_session_tickets_by_default_and_none_once_the_option_turns_them_off") {
-    int client_maximum_version = 0;
-    SUBCASE("to a TLS 1.3 client") { client_maximum_version = 0; }
-    SUBCASE("to a TLS 1.2 client") { client_maximum_version = TLS1_2_VERSION; }
-
     Listener issuing = tls_loopback_listener();
-    issuing.tls.minimum_version = TlsVersion::Tls12;
     Listener silent = issuing;
     silent.tls.session_tickets = false;
 
@@ -226,8 +276,7 @@ TEST_CASE("issues_session_tickets_by_default_and_none_once_the_option_turns_them
     const auto silent_fixture =
         started_test_server(make_router(), options_serving(std::move(silent)));
 
-    TlsClientOptions tls_options = offering_http11();
-    tls_options.maximum_version = client_maximum_version;
+    const TlsClientOptions tls_options = offering_http11();
 
     const SslSessionHandle ticketed =
         session_after_one_request(issuing_fixture->port(), tls_options);
