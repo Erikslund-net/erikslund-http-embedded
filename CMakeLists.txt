@@ -1,6 +1,6 @@
 # 3.31 because the fetched Glaze requires it; a newer CMake applies its policies up to 4.3.
 cmake_minimum_required(VERSION 3.31...4.3)
-project(erikslund_http VERSION 0.2.0 LANGUAGES CXX)
+project(erikslund_http VERSION 0.2.1 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(CMakePackageConfigHelpers)
