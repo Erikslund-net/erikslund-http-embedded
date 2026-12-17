@@ -777,8 +777,10 @@ std::expected<void, ParseError> internal::RequestParser::parse_head(
 
     const size_t request_line_end =
         find_resuming(request_bytes, kCrlf, request_line_search_from_);
+    const size_t unfinished_line_bytes =
+        request_bytes.ends_with(kCrlf.front()) ? request_bytes.size() - 1 : request_bytes.size();
     const size_t request_line_bytes =
-        request_line_end == std::string_view::npos ? request_bytes.size() : request_line_end;
+        request_line_end == std::string_view::npos ? unfinished_line_bytes : request_line_end;
     if (request_line_bytes > limits.max_request_line_bytes)
         return std::unexpected(ParseError::TargetTooLong);
 

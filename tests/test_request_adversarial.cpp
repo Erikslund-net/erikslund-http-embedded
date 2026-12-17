@@ -1358,6 +1358,39 @@ TEST_CASE("a terminator is found wherever the reads happen to split it") {
     }
 }
 
+TEST_CASE("a request line exactly at its limit is accepted wherever the reads split it") {
+    const std::string wire = get_with_target("/" + repeated(kPaddingTargetBytes, 'a'));
+    RequestLimits limits;
+    limits.max_request_line_bytes = request_line_bytes_of(wire);
+
+    for (size_t split = 1; split < wire.size(); ++split) {
+        CAPTURE(split);
+        internal::RequestParser parser;
+        const auto partial = parser.parse(std::string_view(wire).substr(0, split), limits);
+        REQUIRE_MESSAGE(still_needs_more(partial), "unexpected ",
+                        std::string(outcome_name(partial)));
+
+        const auto result = parser.parse(wire, limits);
+        REQUIRE_MESSAGE(result.has_value(), "unexpected ", std::string(outcome_name(result)));
+    }
+}
+
+TEST_CASE("a request line one byte over its limit is refused before its line end arrives") {
+    const std::string wire = get_with_target("/" + repeated(kPaddingTargetBytes, 'a'));
+    const size_t line_bytes = request_line_bytes_of(wire);
+    RequestLimits limits;
+    limits.max_request_line_bytes = line_bytes - 1;
+
+    for (size_t received = line_bytes; received <= line_bytes + kCrlf.size(); ++received) {
+        CAPTURE(received);
+        internal::RequestParser parser;
+        const auto result = parser.parse(std::string_view(wire).substr(0, received), limits);
+        REQUIRE_FALSE(result.has_value());
+        CHECK_MESSAGE(result.error() == ParseError::TargetTooLong, "-> ",
+                      std::string(outcome_name(result)));
+    }
+}
+
 TEST_CASE("a head that arrives one byte per read is found on its last byte and no sooner") {
     internal::RequestParser parser;
     for (size_t end = 1; end < kStraddledHead.size(); ++end)

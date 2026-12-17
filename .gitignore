@@ -35,6 +35,9 @@ dev-certificates/
 # E2E failure evidence.
 e2e/logs/
 
+# Fuzz campaign reports and crashing inputs.
+fuzz/logs/
+
 # Editor and OS files.
 .vscode/
 .idea/
